@@ -187,9 +187,13 @@ export async function runList(
         steps.push(async () => {
           // Preselect the configured default for the chosen repo (the repo step
           // has already run by now), unless the user already picked a mode.
-          const configuredMode = state.pickedRepo
-            ? getEffectiveConfig(state.pickedRepo, store).agent_mode
+          const repoConfig = state.pickedRepo
+            ? getEffectiveConfig(state.pickedRepo, store)
             : undefined;
+          // Orca takes the permission mode from its own agent args, so the
+          // answer would be ignored: skip the question.
+          if (repoConfig?.ide === 'orca') return true;
+          const configuredMode = repoConfig?.agent_mode;
           const chosen = await clack.select({
             message: 'Permission mode:',
             initialValue: state.mode ?? configuredMode,

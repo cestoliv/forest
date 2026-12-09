@@ -627,7 +627,12 @@ describe('createAgentWorktree (ide selection)', () => {
       expect.objectContaining({
         repoRoot: repoDir,
         worktreePath: expect.any(String),
-        commandLine: "claude --permission-mode default 'do stuff'",
+        agent: {
+          agent: 'claude',
+          prompt: 'do stuff',
+          model: undefined,
+          surface: 'terminal',
+        },
       }),
     );
     expect(writeAgentTask).not.toHaveBeenCalled();
@@ -645,8 +650,58 @@ describe('createAgentWorktree (ide selection)', () => {
 
     expect(startAgentInOrca).toHaveBeenCalledWith(
       expect.objectContaining({
-        commandLine:
-          "claude --permission-mode default --model fable 'do stuff'",
+        agent: expect.objectContaining({ model: 'fable' }),
+      }),
+    );
+  });
+
+  it('reads the agent id and a --model fallback from agent_command', async () => {
+    const store = configure({
+      ide: 'orca',
+      agent_command: 'claude --model opus --name {{branch}}',
+    });
+
+    await createAgentWorktree('feature', 'do stuff', {
+      repoRoot: repoDir,
+      store,
+    });
+
+    expect(startAgentInOrca).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: expect.objectContaining({ agent: 'claude', model: 'opus' }),
+      }),
+    );
+  });
+
+  it('passes the configured orca_surface', async () => {
+    const store = configure({ ide: 'orca', orca_surface: 'chat' });
+
+    await createAgentWorktree('feature', 'do stuff', {
+      repoRoot: repoDir,
+      store,
+    });
+
+    expect(startAgentInOrca).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: expect.objectContaining({ surface: 'chat' }),
+      }),
+    );
+  });
+
+  it('warns and falls back to terminal on an invalid orca_surface', async () => {
+    const store = configure({ ide: 'orca', orca_surface: 'cli' });
+    const lines: string[] = [];
+
+    await createAgentWorktree('feature', 'do stuff', {
+      repoRoot: repoDir,
+      store,
+      report: (m) => lines.push(m),
+    });
+
+    expect(lines.join('\n')).toContain('Invalid orca_surface "cli"');
+    expect(startAgentInOrca).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agent: expect.objectContaining({ surface: 'terminal' }),
       }),
     );
   });
