@@ -14,6 +14,8 @@ export interface RepoConfig {
   agent_trigger_chord: string;
   agent_mode: string;
   agent_model: string;
+  /** Where `wt agent --ide orca` opens the agent: `terminal` or `chat`. */
+  orca_surface: string;
 }
 
 export interface WtConfig extends RepoConfig {
@@ -35,6 +37,7 @@ export const DEFAULT_CONFIG: WtConfig = {
   auto_refresh_minutes: 5,
   agent_mode: 'default',
   agent_model: '',
+  orca_surface: 'terminal',
   repos: [],
   repo_overrides: {},
 };

@@ -28,7 +28,8 @@ Launch the interactive TUI. Always shows worktrees across all registered repos, 
 repo (picker), then the branch. `A` then adds two more steps:
 
 - `C` — **worktree (repo → branch)**
-- `A` — **worktree (repo → branch) → plan prompt → permission mode**
+- `A` — **worktree (repo → branch) → plan prompt → permission mode** (the mode
+  step is skipped when the repo's `ide` is `orca`)
 
 Pressing `Esc` at any step goes back to the previous step (your earlier answers
 are preserved); pressing `Esc` on the first step returns to the list.
@@ -61,7 +62,7 @@ with a non-zero exit instead of prompting.)
 ### `wt agent <branch> <plan_prompt> [--mode <mode>] [--model <model>] [--repo <path>] [--ide <ide>]`
 
 Create a worktree (same as `wt create`) **and** auto-start an AI agent in Zed's
-integrated terminal (or an Orca terminal — see `--ide` below), pre-filled with
+integrated terminal (or an Orca terminal or chat — see `--ide` below), pre-filled with
 `<plan_prompt>` and left interactive for you to take over.
 
 ```bash
@@ -108,16 +109,21 @@ with `--ide zed|orca` (precedence: `--ide` → `config.ide` → `zed`).
 for you to grant it and confirm, then retries automatically.
 
 **Orca (`ide: orca`).** Instead of the Zed automation, it registers the repo
-(`orca repo add --path <repoRoot>`) and starts the agent in a terminal attached
-to the worktree (`orca terminal create --worktree path:<worktree> --command
-'<agent_command> --permission-mode <mode> --model <model> '\''<plan_prompt>'\'''`) — the exact
-same command string the Zed path builds. No keymap or Accessibility needed. A
-launch counts as started only when `orca terminal create` exits 0 **and** its
-JSON reports `ok: true`. If Orca's runtime is not running it launches it (`orca
-open`) and polls `orca status` for a few seconds; it proceeds once reachable,
+(`orca repo add --path <repoRoot>`) and starts the agent with `orca agent launch
+--agent <id> --worktree path:<worktree> --surface <orca_surface> --prompt
+<plan_prompt> [--model <model>]`. Orca builds the agent command line from its
+own per-agent settings, so set extra Claude flags (such as `--permission-mode`
+or `--remote-control`) in Orca's agent args. From `agent_command`, `wt` reads
+only the agent id (its first word) and a `--model` fallback. `--mode`,
+`agent_mode` and the other flags do not apply. `orca_surface` (`terminal` by
+default, or `chat`) picks where the agent opens. No keymap or Accessibility
+needed. A launch counts as started only when `orca agent launch` exits 0
+**and** its JSON reports `ok: true`. A failure prints Orca's error code and
+message. If Orca's runtime is not running it launches it (`orca open`) and polls `orca status` for a few seconds; it proceeds once reachable,
 and only falls back to an actionable error if it never comes up. Interactive
-`wt agent`/`wt create` runs also switch Orca to the new terminal (best-effort,
-via `orca terminal switch`); the `agent-spawner` daemon does not (avoids
+`wt agent`/`wt create` runs also switch Orca to the new chat or terminal
+(`agent launch --focus`, or a best-effort `orca terminal switch` for `wt
+create`); the `agent-spawner` daemon does not (avoids
 stealing focus on each dispatch).
 
 On other platforms, or when `ide` is neither `zed` nor `orca`, the worktree is
@@ -331,6 +337,7 @@ Config is stored as JSON. Get the path with `wt config --path`.
 | `agent_command`       | `string`   | `"claude"`                        | Base command `wt agent` runs in Zed; `--permission-mode <mode>` is injected (any existing one replaced). Supports `{{…}}` templating, including `{{prompt}}`: if present, the plan prompt is substituted there; if absent, `<plan_prompt>` is appended single-quoted |
 | `agent_mode`          | `string`   | `"default"`                       | Default Claude Code permission mode for `wt agent`; the `--mode` flag overrides it. One of `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`        |
 | `agent_model`         | `string`   | `""`                              | Model passed to the agent as `--model`; empty = not passed (Claude Code default)                                                                                          |
+| `orca_surface`        | `string`   | `"terminal"`                      | Where `wt agent --ide orca` opens the agent: `terminal` or `chat` (passed to `orca agent launch --surface`)                                                                |
 | `agent_trigger_chord` | `string`   | `"ctrl-shift-cmd-c"`              | Zed keymap chord `wt agent` installs/presses to spawn the agent task                                                                                                      |
 | `auto_refresh_minutes`| `number`   | `5`                               | How often the interactive list (`wt`) re-fetches worktrees and updates the "last refreshed" header; `0` disables auto-refresh. **Global only** — not per-repo overridable |
 | `repos`               | `string[]` | `[]`                              | Registered repo paths (auto-populated on first use)                                                                                                                       |
@@ -338,7 +345,7 @@ Config is stored as JSON. Get the path with `wt config --path`.
 
 ### Per-repo overrides
 
-Override any field (`worktree_path`, `base_branch`, `setup_commands`, `teardown_commands`, `ide`, `ide_open_args`, `agent_command`, `agent_mode`, `agent_model`, `agent_trigger_chord`) for a specific repo. `auto_refresh_minutes` is global-only and cannot be overridden per repo:
+Override any field (`worktree_path`, `base_branch`, `setup_commands`, `teardown_commands`, `ide`, `ide_open_args`, `agent_command`, `agent_mode`, `agent_model`, `orca_surface`, `agent_trigger_chord`) for a specific repo. `auto_refresh_minutes` is global-only and cannot be overridden per repo:
 
 ```json
 {

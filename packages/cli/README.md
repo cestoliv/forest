@@ -69,13 +69,17 @@ terminal — pre-filled with your prompt and left interactive for you to take ov
 **Zed or Orca.** The launch target is the `ide` config key (default `zed`),
 overridable per invocation with `--ide zed|orca`. With `--ide orca` (or `ide`
 set to `orca`) `wt agent` instead registers the repo with Orca (`orca repo
-add`) and starts the same agent command inside a terminal attached to the
-worktree (`orca terminal create`) — same worktree-creation flow, same command
-string, different host. If Orca's runtime isn't running it launches it (`orca
-open`) and waits a few seconds for it to come up before continuing; only if it
+add`) and starts the agent with `orca agent launch`. Orca builds the agent
+command line from its own per-agent settings, so put extra Claude flags (such
+as `--permission-mode auto` or `--remote-control`) in Orca's agent args. `wt`
+reads only the agent id (the first word of `agent_command`) and a `--model`
+fallback from `agent_command`, and `--mode` does not apply. The `orca_surface`
+config key (`terminal` by default, or `chat`) picks whether the agent opens in
+a terminal or in Orca's chat UI. If Orca's runtime isn't running it launches
+it (`orca open`) and waits a few seconds for it to come up before continuing; only if it
 never becomes ready does it fall back to an actionable error without starting
-the agent. Interactive runs also switch Orca to the new terminal (best-effort,
-via `orca terminal switch`); the `agent-spawner` daemon deliberately doesn't (so
+the agent. Interactive runs also switch Orca to the new chat or terminal
+(`orca agent launch --focus`); the `agent-spawner` daemon deliberately doesn't (so
 a batch of dispatches doesn't keep stealing focus).
 
 **Available modes** (`--mode`, defaults to `default`; change the default with
@@ -135,7 +139,8 @@ auto-registered for discovery, never used to scope the list.
 work from anywhere and are step-by-step wizards. They **always** prompt for the
 repo first, then the branch (`C` stops there); `A` adds a plan prompt and a
 permission mode — **worktree (repo → branch) → plan prompt → permission
-mode**. Pressing `Esc` steps back to the previous question (answers preserved),
+mode**. The permission mode question is skipped for a repo whose `ide` is
+`orca`, because Orca sets the mode from its own agent args. Pressing `Esc` steps back to the previous question (answers preserved),
 or back to the list from the first step. After creating, the list **refreshes
 and stays open** (preserving your search and cursor) instead of exiting — only
 `Enter` and `Q`/`Esc` leave the TUI. `P` prunes every worktree whose branch has
@@ -401,6 +406,7 @@ close the editor, `wt config` prints the parse error and exits 1.
 | `agent_command`       | `"claude"`                        | Base command; `--permission-mode <mode>` injected. Prompt is substituted at `{{prompt}}` if present, else appended (supports [`{{…}}` templating](#command-templating)) |
 | `agent_mode`          | `"default"`                       | Default permission mode for `wt agent` (overridden by `--mode`)                     |
 | `agent_model`         | `""`                              | Model passed to the agent as `--model`; empty = not passed (Claude Code default)     |
+| `orca_surface`        | `"terminal"`                      | Where `wt agent --ide orca` opens the agent: `terminal` or `chat`                    |
 | `agent_trigger_chord` | `"ctrl-shift-cmd-c"`              | Zed keymap chord `wt agent` installs and presses                                    |
 | `auto_refresh_minutes`| `5`                               | How often the interactive list re-fetches worktrees (shows a "last refreshed" header); `0` disables it. **Global only** — not per-repo overridable |
 | `repo_overrides`      | `{}`                              | Per-repo overrides for the keys above (except the global-only `auto_refresh_minutes`) |

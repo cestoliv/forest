@@ -3,10 +3,9 @@
 // Orca automation for `wt agent`/`wt create` when `ide` is "orca". Unlike the
 // Zed path (which drives the editor's task runner + a keystroke), Orca exposes
 // a CLI: we create the worktree ourselves with plain git, register the repo
-// with `orca repo add`, then attach a terminal to the worktree with
-// `orca terminal create` — running our own agent command line inside it (the
-// same string the Zed path builds), or just an interactive shell when opening
-// without an agent.
+// with `orca repo add`, then start the agent with `orca agent launch` (Orca
+// builds the agent command line from its own settings), or open a plain
+// interactive shell with `orca terminal create` when opening without an agent.
 import { spawn } from 'node:child_process';
 import * as clack from '@clack/prompts';
 import { isInteractive } from './interactive.js';
@@ -18,9 +17,7 @@ import { isInteractive } from './interactive.js';
 /**
  * Build the agent command line `<agentCommand> '<prompt>'`, injecting
  * `--permission-mode <mode>` and `--model <model>` and single-quoting the prompt.
- * This is the single source of truth for that string: the Zed path wraps it in
- * a `.zed/tasks.json` task (see `buildAgentTask`), the Orca path passes it to
- * `orca terminal create --command`.
+ * The Zed path wraps it in a `.zed/tasks.json` task (see `buildAgentTask`).
  *
  * When a mode is provided, `--permission-mode <mode>` is injected, removing any
  * existing `--permission-mode` flag from `agentCommand` first to avoid
@@ -74,6 +71,23 @@ export function buildAgentCommandLine(
  */
 const STATUS_ARGS = ['status', '--json'];
 
+/** Where `orca agent launch` opens the agent: Orca's chat UI or a terminal. */
+export const ORCA_SURFACES = ['terminal', 'chat'] as const;
+export type OrcaSurface = (typeof ORCA_SURFACES)[number];
+
+export const isOrcaSurface = (value: string): value is OrcaSurface =>
+  ORCA_SURFACES.includes(value as OrcaSurface);
+
+/** What `orca agent launch` starts: Orca builds the agent CLI itself. */
+export interface OrcaAgentLaunch {
+  /** Orca agent id, as `orca agent installed` lists it (e.g. `claude`). */
+  agent: string;
+  prompt: string;
+  /** Provider model id; omitted when empty (Orca's default applies). */
+  model?: string;
+  surface: OrcaSurface;
+}
+
 /** The `orca` invocations a launch needs, as argv arrays (no shell). */
 export interface OrcaCommands {
   /** `orca status --json` — probe the runtime before doing anything. */
@@ -82,44 +96,49 @@ export interface OrcaCommands {
   open: string[];
   /** `orca repo add --path <repoRoot> --json` — idempotent registration. */
   repoAdd: string[];
-  /** `orca terminal create …` — attach a terminal to the worktree. */
-  terminalCreate: string[];
+  /** `orca agent launch …` (agent) or `orca terminal create …` (plain open). */
+  launch: string[];
 }
 
 /**
- * Build the argv arrays for the Orca launch flow. `commandLine`, when given,
- * becomes the terminal's startup command (the agent); omit it to open a plain
- * interactive shell in the worktree (the non-agent `wt create` path). `title`
- * labels the terminal tab. The worktree is addressed by absolute path via the
- * `path:` selector, so it works on a worktree we created with plain git (not
- * only ones Orca created itself).
+ * Build the argv arrays for the Orca launch flow. With `agent`, the launch is
+ * `orca agent launch`: Orca builds the agent command line from its own
+ * per-agent settings, so only the agent id, prompt, model and surface come
+ * from `wt`. Without it, the launch opens a plain interactive shell in the
+ * worktree (`terminal create`, the non-agent `wt create` path) labelled with
+ * `title`. The worktree is addressed by absolute path via the `path:` selector,
+ * so it works on a worktree we created with plain git.
  *
- * Note: focus is NOT done via `terminal create --focus` — that flag reliably
- * times out ("waiting for terminal handle") on the installed Orca. Instead the
- * caller reveals the tab afterwards with `terminal switch` (see
- * `buildSwitchCommand`).
+ * `focus` adds `--focus` to `agent launch`, which reveals a chat or a terminal.
+ * `terminal create` never gets it: its `--focus` reliably timed out ("waiting
+ * for terminal handle"), so that caller reveals the tab afterwards with
+ * `terminal switch` (see `buildSwitchCommand`).
  */
 export function buildOrcaCommands(opts: {
   repoRoot: string;
   worktreePath: string;
-  commandLine?: string;
+  agent?: OrcaAgentLaunch;
   title?: string;
+  focus?: boolean;
 }): OrcaCommands {
-  const { repoRoot, worktreePath, commandLine, title } = opts;
-  const terminalCreate = [
-    'terminal',
-    'create',
-    '--worktree',
-    `path:${worktreePath}`,
-  ];
-  if (title) terminalCreate.push('--title', title);
-  if (commandLine) terminalCreate.push('--command', commandLine);
-  terminalCreate.push('--json');
+  const { repoRoot, worktreePath, agent, title, focus } = opts;
+  const worktree = ['--worktree', `path:${worktreePath}`];
+  let launch: string[];
+  if (agent) {
+    launch = ['agent', 'launch', '--agent', agent.agent, ...worktree];
+    launch.push('--surface', agent.surface, '--prompt', agent.prompt);
+    if (agent.model) launch.push('--model', agent.model);
+    if (focus) launch.push('--focus');
+  } else {
+    launch = ['terminal', 'create', ...worktree];
+    if (title) launch.push('--title', title);
+  }
+  launch.push('--json');
   return {
     status: [...STATUS_ARGS],
     open: ['open', '--json'],
     repoAdd: ['repo', 'add', '--path', repoRoot, '--json'],
-    terminalCreate,
+    launch,
   };
 }
 
@@ -200,19 +219,45 @@ export function isOrcaSuccess(result: OrcaResult): boolean {
 export function parseOrcaError(result: OrcaResult): {
   code: string;
   message: string;
+  recovery: string;
 } {
   try {
     const parsed = JSON.parse(result.stdout) as {
-      error?: { code?: unknown; message?: unknown };
+      error?: {
+        code?: unknown;
+        message?: unknown;
+        data?: { recoveryCommand?: unknown; operationId?: unknown };
+      };
     };
-    const { code, message } = parsed.error ?? {};
+    const { code, message, data } = parsed.error ?? {};
     return {
       code: typeof code === 'string' ? code : '',
       message: typeof message === 'string' ? message : '',
+      recovery: recoveryOf(data?.recoveryCommand, data?.operationId),
     };
   } catch {
-    return { code: '', message: '' };
+    return { code: '', message: '', recovery: '' };
   }
+}
+
+/** Quote one argument for a POSIX shell, so a pasted command keeps its words. */
+function shellQuote(arg: string): string {
+  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The command that safely retries a launch whose reply was lost. Orca sends it
+ * as `recoveryCommand` (an argv array, or a string) next to the `operationId`;
+ * with only the id, point at `--retry-launch`. Empty when there is neither.
+ */
+function recoveryOf(command: unknown, operationId: unknown): string {
+  if (Array.isArray(command) && command.every((a) => typeof a === 'string')) {
+    return command.map(shellQuote).join(' ');
+  }
+  if (typeof command === 'string' && command.trim()) return command.trim();
+  return typeof operationId === 'string' && operationId
+    ? `the same command with --retry-launch ${operationId}`
+    : '';
 }
 
 /**
@@ -221,22 +266,15 @@ export function parseOrcaError(result: OrcaResult): {
  * visibility* off (the default for repos added before Orca 1.4 grandfathered
  * the setting) ignores every worktree Orca didn't create itself.
  *
- * Orca reports that two ways, so match both:
- * - `selector_not_found` — the `--worktree path:<abs>` selector missed outright.
- * - `runtime_error` / "Timed out waiting for terminal handle after creation" —
- *   the selector resolves, but the hidden worktree has no UI pane to adopt the
- *   terminal, so the handle never arrives. Only agent commands hit this one; a
- *   plain command falls back to a background pty and succeeds, which is why
- *   `wt create` works on a repo where `wt agent` fails.
+ * Only `selector_not_found` counts: the `--worktree path:<abs>` selector
+ * missed, so nothing started and a retry is safe. Any other failure, such as a
+ * handle timeout, may have started the agent already, and `agent launch` says
+ * never to retry those as a fresh launch.
  *
  * Fails closed (false) on non-JSON output or any other error shape.
  */
 export function isWorktreeInvisible(result: OrcaResult): boolean {
-  const { code, message } = parseOrcaError(result);
-  if (code === 'selector_not_found') return true;
-  return (
-    code === 'runtime_error' && message.includes('waiting for terminal handle')
-  );
+  return parseOrcaError(result).code === 'selector_not_found';
 }
 
 /**
@@ -245,21 +283,19 @@ export function isWorktreeInvisible(result: OrcaResult): boolean {
  */
 function failureDetail(result: OrcaResult): string {
   const { code, message } = parseOrcaError(result);
-  const detail = message || result.stderr.trim();
-  if (!detail) return '';
+  // Orca sometimes repeats the code as the message: show it once.
+  const detail = (message !== code && message) || result.stderr.trim();
+  if (!detail) return code ? ` (${code})` : '';
   return code ? `: ${detail} (${code})` : `: ${detail}`;
 }
 
 /**
- * Actionable hint shown when `terminal create` fails because Orca can't see the
- * worktree — explains the cause and the fix, so the cryptic "create failed"
- * line becomes something the user can act on.
+ * Hint shown after a launch fails because Orca can't see the worktree. It
+ * names the likely cause and the fix, without claiming it is the cause.
  */
 export const WORKTREE_INVISIBLE_HINT =
-  "\u2717 orca terminal create failed: Orca can't see this worktree.\n" +
-  '  wt creates worktrees with plain git, but this repo has external-worktree\n' +
-  '  visibility turned off in Orca, so Orca ignores them and the terminal has\n' +
-  '  no pane to attach to.\n' +
+  "  Orca can't see this worktree. wt creates worktrees with plain git, and\n" +
+  '  Orca ignores them in a repo whose external-worktree visibility is off.\n' +
   "  Fix: in Orca, open this repo's settings and enable showing its external\n" +
   '  worktrees, then retry. No CLI or config file sets it: Orca rewrites its\n' +
   '  state file from memory.';
@@ -283,7 +319,7 @@ export type OrcaRunner = (args: string[]) => Promise<OrcaResult>;
 export type Sleeper = (ms: number) => Promise<void>;
 
 /**
- * Ask the user whether to retry after a fixable `terminal create` failure
+ * Ask the user whether to retry after a fixable launch failure
  * (external-worktree visibility off). Returns true to retry. Injectable so
  * tests don't touch a real prompt; the default (`defaultConfirmRetry`) is
  * TTY-gated, so a non-interactive caller (the daemon) never prompts and just
@@ -396,7 +432,7 @@ const defaultConfirmRetry: RetryConfirm = async () => {
   if (!isInteractive()) return false;
   const proceed = await clack.confirm({
     message:
-      'Enabled external-worktree visibility for this repo in Orca? Retry terminal create?',
+      'Enabled external-worktree visibility for this repo in Orca? Retry?',
   });
   return !clack.isCancel(proceed) && proceed === true;
 };
@@ -459,18 +495,18 @@ function reportSpawnFailure(
 }
 
 /**
- * Run the ensure-runtime → repo add → terminal create sequence, reporting only
+ * Run the ensure-runtime → repo add → launch sequence, reporting only
  * the failure paths (the caller prints the success line so "agent started" vs.
- * "opened" reads correctly). Returns true only when `terminal create` succeeds
+ * "opened" reads correctly). Returns true only when the launch succeeds
  * (exit 0 **and** `ok: true`, per `isOrcaSuccess`).
  *
- * When `focus` is set (interactive runs), the created tab is revealed with a
- * best-effort `terminal switch` — a failed/absent switch never fails the launch
- * (the terminal is already created and running).
+ * When `focus` is set (interactive `terminal create` runs), the created tab is
+ * revealed with a best-effort `terminal switch` — a failed/absent switch never
+ * fails the launch (the terminal is already created and running).
  *
- * A `terminal create` failure that means Orca can't see the plain-git worktree
+ * A launch failure that means Orca can't see the plain-git worktree
  * (external-worktree visibility off) is fixable in
- * Orca's UI, so `confirmRetry` guides the user and re-runs the create until it
+ * Orca's UI, so `confirmRetry` guides the user and re-runs the launch until it
  * works or they decline. `confirmRetry` returns false for a non-interactive
  * caller (the daemon), so batch dispatch just reports the hint and gives up.
  */
@@ -490,23 +526,28 @@ async function runOrcaFlow(
     return false;
   }
 
-  let term = await runner(cmds.terminalCreate);
-  // Guide-and-retry the fixable case: the worktree is invisible to Orca. The
-  // hint (which already carries the "✗ … failed" line) is reprinted each round;
-  // a declined/non-TTY confirm ends here without the generic failure line, since
-  // the hint is the more useful message.
+  const label = `orca ${cmds.launch[0]} ${cmds.launch[1]}`;
+  let term = await runner(cmds.launch);
+  // Guide-and-retry the fixable case: the worktree is invisible to Orca. Each
+  // round prints Orca's own reason, then the hint; a declined/non-TTY confirm
+  // ends here.
   while (!isOrcaSuccess(term) && isWorktreeInvisible(term)) {
+    report(`✗ ${label} failed${failureDetail(term)}.`);
     report(WORKTREE_INVISIBLE_HINT);
     if (!(await confirmRetry())) return false;
-    term = await runner(cmds.terminalCreate);
+    term = await runner(cmds.launch);
   }
   if (!isOrcaSuccess(term)) {
-    report(`✗ orca terminal create failed${failureDetail(term)}.`);
+    report(`✗ ${label} failed${failureDetail(term)}.`);
+    // A lost reply may have started the agent already: a fresh launch could
+    // start a second one, so print Orca's safe retry instead.
+    const { recovery } = parseOrcaError(term);
+    if (recovery) report(`  To retry safely, run ${recovery}`);
     return false;
   }
 
   // Reveal the new tab (interactive runs only). Best-effort: the `--focus` flag
-  // on `terminal create` is broken on the installed Orca, so switch afterwards
+  // timed out on `terminal create`, so switch afterwards
   // using the runtime handle; if it isn't present or the switch fails, the
   // terminal still exists — focus is cosmetic, so we don't fail the launch.
   if (focus) {
@@ -521,7 +562,7 @@ interface OrcaLaunchBase {
   repoRoot: string;
   worktreePath: string;
   title?: string;
-  /** Add `--focus` so Orca switches to the new terminal (interactive runs). */
+  /** Reveal the new chat or terminal in Orca (interactive runs). */
   focus?: boolean;
   runner?: OrcaRunner;
   report?: (msg: string) => void;
@@ -558,19 +599,18 @@ export function openWorktreeInOrca(opts: OrcaLaunchBase): Promise<boolean> {
 }
 
 /**
- * Register the repo with Orca and start the agent inside a terminal attached to
- * the worktree — the `wt agent --ide orca` path. `commandLine` is the fully
- * built agent invocation (see `buildAgentCommandLine`). Returns true only when
- * `terminal create` succeeds (the agent actually launched).
+ * Register the repo with Orca and start the agent with `orca agent launch` —
+ * the `wt agent --ide orca` path. Orca builds the agent command line from its
+ * own per-agent settings, so `wt`'s `agent_command` flags do not apply.
+ * Returns true only when the launch succeeds (the agent actually started).
  */
 export function startAgentInOrca(
-  opts: OrcaLaunchBase & { commandLine: string },
+  opts: OrcaLaunchBase & { agent: OrcaAgentLaunch },
 ): Promise<boolean> {
   const {
     repoRoot,
     worktreePath,
-    commandLine,
-    title,
+    agent,
     focus,
     runner = defaultRunner,
     sleep = defaultSleep,
@@ -578,11 +618,12 @@ export function startAgentInOrca(
   } = opts;
   const report = opts.report ?? ((m) => console.log(m));
   return runOrcaFlow(
-    buildOrcaCommands({ repoRoot, worktreePath, commandLine, title }),
+    buildOrcaCommands({ repoRoot, worktreePath, agent, focus }),
     runner,
     report,
     sleep,
-    focus ?? false,
+    // `agent launch --focus` already reveals it: no `terminal switch` after.
+    false,
     confirmRetry,
   );
 }

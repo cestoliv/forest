@@ -92,50 +92,84 @@ describe('buildAgentCommandLine', () => {
 });
 
 describe('buildOrcaCommands', () => {
-  it('builds status, open, repo add, and terminal create argv', () => {
+  it('builds status, open, repo add, and agent launch argv', () => {
     const cmds = buildOrcaCommands({
       repoRoot: '/repo',
       worktreePath: '/repo-feat',
-      commandLine: "claude 'go'",
-      title: 'wt: agent',
+      agent: {
+        agent: 'claude',
+        prompt: "it's go",
+        model: 'opus',
+        surface: 'terminal',
+      },
     });
     expect(cmds.status).toEqual(['status', '--json']);
     expect(cmds.open).toEqual(['open', '--json']);
     expect(cmds.repoAdd).toEqual(['repo', 'add', '--path', '/repo', '--json']);
-    expect(cmds.terminalCreate).toEqual([
+    expect(cmds.launch).toEqual([
+      'agent',
+      'launch',
+      '--agent',
+      'claude',
+      '--worktree',
+      'path:/repo-feat',
+      '--surface',
+      'terminal',
+      '--prompt',
+      "it's go",
+      '--model',
+      'opus',
+      '--json',
+    ]);
+  });
+
+  it('omits --model when empty and passes the chat surface', () => {
+    const cmds = buildOrcaCommands({
+      repoRoot: '/repo',
+      worktreePath: '/repo-feat',
+      agent: { agent: 'claude', prompt: 'go', model: '', surface: 'chat' },
+    });
+    expect(cmds.launch).not.toContain('--model');
+    expect(cmds.launch).toContain('chat');
+  });
+
+  it('opens a plain terminal when no agent is given', () => {
+    const cmds = buildOrcaCommands({
+      repoRoot: '/repo',
+      worktreePath: '/repo-feat',
+      title: 'wt',
+    });
+    expect(cmds.launch).toEqual([
       'terminal',
       'create',
       '--worktree',
       'path:/repo-feat',
       '--title',
-      'wt: agent',
-      '--command',
-      "claude 'go'",
+      'wt',
       '--json',
     ]);
   });
 
-  it('omits --command when no commandLine is given (plain open)', () => {
-    const cmds = buildOrcaCommands({
-      repoRoot: '/repo',
-      worktreePath: '/repo-feat',
-    });
-    expect(cmds.terminalCreate).toEqual([
-      'terminal',
-      'create',
-      '--worktree',
-      'path:/repo-feat',
-      '--json',
-    ]);
+  it('adds --focus to agent launch only when focus is set', () => {
+    const agent = {
+      agent: 'claude',
+      prompt: 'go',
+      surface: 'terminal' as const,
+    };
+    const base = { repoRoot: '/repo', worktreePath: '/repo-feat', agent };
+    expect(buildOrcaCommands(base).launch).not.toContain('--focus');
+    expect(buildOrcaCommands({ ...base, focus: true }).launch).toContain(
+      '--focus',
+    );
   });
 
-  it('never adds --focus (that flag is broken on the installed Orca)', () => {
+  it('never adds --focus to terminal create (it timed out)', () => {
     const cmds = buildOrcaCommands({
       repoRoot: '/repo',
       worktreePath: '/repo-feat',
-      commandLine: 'claude',
+      focus: true,
     });
-    expect(cmds.terminalCreate).not.toContain('--focus');
+    expect(cmds.launch).not.toContain('--focus');
   });
 });
 
@@ -248,7 +282,7 @@ describe('isWorktreeInvisible', () => {
     ).toBe(true);
   });
 
-  it('is true for the handle-timeout runtime_error (Orca 1.4)', () => {
+  it('is false for the handle-timeout runtime_error (the agent may be running)', () => {
     expect(
       isWorktreeInvisible({
         code: 1,
@@ -261,7 +295,7 @@ describe('isWorktreeInvisible', () => {
         }),
         stderr: '',
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('is false for an unrelated runtime_error', () => {
@@ -346,14 +380,14 @@ function makeRunner(spec: {
   status?: ResultSpec;
   open?: ResultSpec;
   repoAdd?: ResultSpec;
-  terminalCreate?: ResultSpec;
+  launch?: ResultSpec;
   switch?: ResultSpec;
 }): OrcaRunner & { calls: string[][] } {
   const queues = {
     status: toQueue(spec.status ?? REACHABLE),
     open: toQueue(spec.open ?? OK),
     repoAdd: toQueue(spec.repoAdd ?? OK),
-    terminalCreate: toQueue(spec.terminalCreate ?? OK),
+    launch: toQueue(spec.launch ?? OK),
     switch: toQueue(spec.switch ?? OK),
   };
   const calls: string[][] = [];
@@ -368,7 +402,7 @@ function makeRunner(spec: {
             ? 'repoAdd'
             : args[0] === 'terminal' && args[1] === 'switch'
               ? 'switch'
-              : 'terminalCreate';
+              : 'launch';
     return nextFrom(queues[key]);
   });
   return Object.assign(fn, { calls }) as unknown as OrcaRunner & {
@@ -389,35 +423,30 @@ describe('startAgentInOrca', () => {
   const base = {
     repoRoot: '/repo',
     worktreePath: '/repo-feat',
-    commandLine: "claude 'go'",
-    title: 'wt: agent',
+    agent: { agent: 'claude', prompt: 'go', surface: 'terminal' as const },
     sleep: noSleep,
     report: () => {},
   };
 
-  it('runs status -> repo add -> terminal create and returns true when the runtime is up', async () => {
+  it('runs status -> repo add -> agent launch and returns true when the runtime is up', async () => {
     const runner = makeRunner({});
     const started = await startAgentInOrca({ ...base, runner });
     expect(started).toBe(true);
-    expect(runner.calls.map((c) => c[0])).toEqual([
-      'status',
-      'repo',
-      'terminal',
-    ]);
+    expect(runner.calls.map((c) => c[0])).toEqual(['status', 'repo', 'agent']);
   });
 
-  it('treats exit 0 with ok:false on terminal create as NOT started', async () => {
+  it('treats exit 0 with ok:false on agent launch as NOT started', async () => {
     const runner = makeRunner({
-      terminalCreate: { code: 0, stdout: '{"ok":false}', stderr: '' },
+      launch: { code: 0, stdout: '{"ok":false}', stderr: '' },
     });
     const started = await startAgentInOrca({ ...base, runner });
     expect(started).toBe(false);
   });
 
-  it('retries terminal create after an invisible-worktree failure once the user confirms', async () => {
+  it('retries agent launch after an invisible-worktree failure once the user confirms', async () => {
     // First create fails (worktree invisible); after the user flips visibility
     // and confirms, the retry succeeds.
-    const runner = makeRunner({ terminalCreate: [WORKTREE_INVISIBLE, OK] });
+    const runner = makeRunner({ launch: [WORKTREE_INVISIBLE, OK] });
     const lines: string[] = [];
     const confirmRetry = vi.fn(async () => true);
     const started = await startAgentInOrca({
@@ -429,14 +458,14 @@ describe('startAgentInOrca', () => {
     expect(started).toBe(true);
     // Two create attempts; the hint was shown; the user was asked once.
     expect(
-      runner.calls.filter((c) => callKinds([c])[0] === 'terminal').length,
+      runner.calls.filter((c) => callKinds([c])[0] === 'agent').length,
     ).toBe(2);
     expect(confirmRetry).toHaveBeenCalledTimes(1);
     expect(lines).toContain(WORKTREE_INVISIBLE_HINT);
   });
 
   it('gives up (not started) on an invisible worktree when the user declines the retry', async () => {
-    const runner = makeRunner({ terminalCreate: WORKTREE_INVISIBLE });
+    const runner = makeRunner({ launch: WORKTREE_INVISIBLE });
     const lines: string[] = [];
     const started = await startAgentInOrca({
       ...base,
@@ -445,23 +474,100 @@ describe('startAgentInOrca', () => {
       report: (m) => lines.push(m),
     });
     expect(started).toBe(false);
-    // Only one create attempt (no retry); the hint replaces the generic line.
+    // Only one launch attempt (no retry).
     expect(
-      runner.calls.filter((c) => callKinds([c])[0] === 'terminal').length,
+      runner.calls.filter((c) => callKinds([c])[0] === 'agent').length,
     ).toBe(1);
     expect(lines).toContain(WORKTREE_INVISIBLE_HINT);
-    // Exactly one "…create failed" message (the hint) — no duplicate generic
-    // failure line stacked on top of it.
-    expect(
-      lines.filter((l) => l.includes('orca terminal create failed')).length,
-    ).toBe(1);
+    // Exactly one failure line, carrying Orca's own reason.
+    expect(lines.filter((l) => l.includes('failed'))).toEqual([
+      '\u2717 orca agent launch failed (selector_not_found).',
+    ]);
+  });
+
+  it('shows a message that only repeats the code once', async () => {
+    const runner = makeRunner({
+      launch: {
+        code: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'unknown_agent', message: 'unknown_agent' },
+        }),
+        stderr: '',
+      },
+    });
+    const lines: string[] = [];
+    await startAgentInOrca({ ...base, runner, report: (m) => lines.push(m) });
+    expect(lines).toEqual(['\u2717 orca agent launch failed (unknown_agent).']);
+  });
+
+  it("prints Orca's recovery command when a launch reply was lost", async () => {
+    const runner = makeRunner({
+      launch: {
+        code: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'agent_session_operation_unknown',
+            message: 'Orca could not confirm the launch outcome.',
+            data: {
+              operationId: 'op_1',
+              recoveryCommand: [
+                'orca',
+                'agent',
+                'launch',
+                '--prompt',
+                "Fix the user's login; $(rm -rf ~)",
+                '--retry-launch',
+                'op_1',
+              ],
+            },
+          },
+        }),
+        stderr: '',
+      },
+    });
+    const lines: string[] = [];
+    const started = await startAgentInOrca({
+      ...base,
+      runner,
+      report: (m) => lines.push(m),
+    });
+    expect(started).toBe(false);
+    expect(lines).toContain(
+      "  To retry safely, run orca agent launch --prompt 'Fix the user'\\''s login; $(rm -rf ~)' --retry-launch op_1",
+    );
+    // Never relaunched on its own: the agent may already be running.
+    expect(runner.calls.filter((c) => c[0] === 'agent')).toHaveLength(1);
+  });
+
+  it('falls back to --retry-launch <operationId> without a recovery command', async () => {
+    const runner = makeRunner({
+      launch: {
+        code: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'agent_session_operation_unknown',
+            message: 'lost',
+            data: { operationId: 'op_2' },
+          },
+        }),
+        stderr: '',
+      },
+    });
+    const lines: string[] = [];
+    await startAgentInOrca({ ...base, runner, report: (m) => lines.push(m) });
+    expect(lines).toContain(
+      '  To retry safely, run the same command with --retry-launch op_2',
+    );
   });
 
   it("surfaces Orca's own error message on an unrelated create failure", async () => {
     // Orca puts the reason in its --json stdout and leaves stderr empty, so a
     // stderr-only failure line would say nothing useful.
     const runner = makeRunner({
-      terminalCreate: {
+      launch: {
         code: 1,
         stdout: JSON.stringify({
           ok: false,
@@ -478,7 +584,7 @@ describe('startAgentInOrca', () => {
     });
     expect(started).toBe(false);
     expect(lines).toContain(
-      '\u2717 orca terminal create failed: disk is full (runtime_error).',
+      '\u2717 orca agent launch failed: disk is full (runtime_error).',
     );
   });
 
@@ -492,7 +598,7 @@ describe('startAgentInOrca', () => {
       'open',
       'status',
       'repo',
-      'terminal',
+      'agent',
     ]);
   });
 
@@ -505,7 +611,7 @@ describe('startAgentInOrca', () => {
       report: (m) => lines.push(m),
     });
     expect(started).toBe(false);
-    // launched Orca, polled, gave up — never reached repo add / terminal create.
+    // launched Orca, polled, gave up — never reached repo add / agent launch.
     expect(runner.calls.map((c) => c[0])).toContain('open');
     expect(runner.calls.map((c) => c[0])).not.toContain('repo');
     expect(lines.join('\n')).toMatch(/did not become ready/i);
@@ -544,41 +650,18 @@ describe('startAgentInOrca', () => {
     expect(runner.calls.map((c) => c[0])).toEqual(['status', 'repo']);
   });
 
-  it('reveals the tab via `terminal switch` when focus is set (interactive)', async () => {
-    const runner = makeRunner({ terminalCreate: TERM_OK });
+  it('passes --focus to agent launch and never switches when focus is set', async () => {
+    const runner = makeRunner({ launch: TERM_OK });
     const started = await startAgentInOrca({ ...base, runner, focus: true });
     expect(started).toBe(true);
-    expect(callKinds(runner.calls)).toEqual([
-      'status',
-      'repo',
-      'terminal',
-      'switch',
-    ]);
-    const switchCall = runner.calls.find(
-      (c) => c[0] === 'terminal' && c[1] === 'switch',
-    );
-    expect(switchCall).toEqual(buildSwitchCommand('term_x'));
+    expect(callKinds(runner.calls)).toEqual(['status', 'repo', 'agent']);
+    expect(runner.calls[2]).toContain('--focus');
   });
 
-  it('does not switch by default (daemon dispatch)', async () => {
-    const runner = makeRunner({ terminalCreate: TERM_OK });
+  it('does not focus by default (daemon dispatch)', async () => {
+    const runner = makeRunner({ launch: TERM_OK });
     await startAgentInOrca({ ...base, runner });
-    expect(callKinds(runner.calls)).not.toContain('switch');
-  });
-
-  it('still counts as started when focus is set but the switch fails (cosmetic)', async () => {
-    const runner = makeRunner({
-      terminalCreate: TERM_OK,
-      switch: { code: 1, stdout: '', stderr: 'nope' },
-    });
-    const started = await startAgentInOrca({ ...base, runner, focus: true });
-    expect(started).toBe(true);
-  });
-
-  it('skips the switch when focus is set but the create output has no handle', async () => {
-    const runner = makeRunner({ terminalCreate: OK }); // OK has no handle
-    const started = await startAgentInOrca({ ...base, runner, focus: true });
-    expect(started).toBe(true);
+    expect(runner.calls[2]).not.toContain('--focus');
     expect(callKinds(runner.calls)).not.toContain('switch');
   });
 });
@@ -611,8 +694,37 @@ describe('openWorktreeInOrca', () => {
     expect(runner.calls.map((c) => c[0])).toContain('open');
   });
 
+  it('still counts as opened when the switch fails (cosmetic)', async () => {
+    const runner = makeRunner({
+      launch: TERM_OK,
+      switch: { code: 1, stdout: '', stderr: 'nope' },
+    });
+    const opened = await openWorktreeInOrca({
+      repoRoot: '/repo',
+      worktreePath: '/repo-feat',
+      runner,
+      sleep: noSleep,
+      report: () => {},
+      focus: true,
+    });
+    expect(opened).toBe(true);
+  });
+
+  it('skips the switch when the create output has no handle', async () => {
+    const runner = makeRunner({});
+    await openWorktreeInOrca({
+      repoRoot: '/repo',
+      worktreePath: '/repo-feat',
+      runner,
+      sleep: noSleep,
+      report: () => {},
+      focus: true,
+    });
+    expect(callKinds(runner.calls)).not.toContain('switch');
+  });
+
   it('reveals the tab via `terminal switch` when focus is set', async () => {
-    const runner = makeRunner({ terminalCreate: TERM_OK });
+    const runner = makeRunner({ launch: TERM_OK });
     await openWorktreeInOrca({
       repoRoot: '/repo',
       worktreePath: '/repo-feat',
