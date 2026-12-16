@@ -199,6 +199,28 @@ Prompt placeholders: `{{url}}`, `{{title}}`, `{{id}}`, `{{description}}`, `{{pro
 `wt queue` lists the queue and the repo of each task (`--json` for scripts). `wt queue start [<id>]`
 starts the next due task, or the given one, now.
 
+### Chains and orphans
+
+`wt chain <task>` shows the `next:` tree of an epic or a chain, with the status of each task, and
+says whether the chain is complete. `<task>` is the epic, any task of the chain, or a task URL. It
+also lists the problems: a `next:` id that does not exist, a task done before the task that names
+it, and an open task that nothing will start. In the TUI, `c` on the **Queue** pane prints the chain
+of the selected task to the log.
+
+```
+Epic: ○ waiting Login  6cFvM833Wp4whXXW
+✓ done    Add the form  6cFvM833Wp4whAAA
+├─ ▶ working Call the API  6cFvM833Wp4whBBB
+│  └─ ○ waiting Write the docs  6cFvM833Wp4whDDD
+└─ ● ready   Add the tests  6cFvM833Wp4whCCC
+1 of 4 done. The chain is not complete.
+```
+
+`wt tasks` lists the Agent Ready tasks no one started, the Agent Error tasks, and the orphans: open
+tasks of a routed project with no agent label, that no task names in `next:`, and that are not an
+epic or a parent. `--ready`, `--error` and `--orphan` pick the lists, and they combine. `--json`
+prints one array per list.
+
 ## The usage gate
 
 Before it starts a task, `wt` reads your Claude subscription usage from the endpoint that Claude

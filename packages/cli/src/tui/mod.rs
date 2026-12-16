@@ -259,6 +259,9 @@ fn user_op(effect: Effect, config: &Config, ui: &ChannelUi) -> Vec<PathBuf> {
         ),
         Effect::Agent => agent_wizard(config, ui),
         Effect::StartTask(id) => start_task(config, id.as_deref(), ui),
+        Effect::Chain(id) => todoist_ctx(config)
+            .and_then(|(t, api)| crate::chain::chain(&api, &t.labels, &id))
+            .map(|c| crate::chain::render(&c).iter().for_each(|l| ui.info(l))),
         Effect::PruneBranch => match ui
             .input("Branch to prune", "")
             .filter(|b| !b.trim().is_empty())

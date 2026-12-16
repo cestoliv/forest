@@ -43,6 +43,18 @@ pub enum Command {
     Prune(PruneArgs),
     /// Show the Todoist queue, or force-start a task.
     Queue(QueueArgs),
+    /// Show the next: tree of an epic or a chain, and whether it is complete.
+    #[command(after_help = "Examples:
+  wt chain 6cFvM833Wp4whXXW          an epic, or any task of its chain
+  wt chain https://app.todoist.com/app/task/fix-login-6cFvM833Wp4whXXW --json")]
+    Chain {
+        /// A task id or a task URL.
+        task: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the Agent Ready, Agent Error and orphan tasks. No flag lists all three.
+    Tasks(TasksArgs),
     /// Manage the repos wt knows about.
     #[command(subcommand)]
     Repo(RepoCommand),
@@ -135,6 +147,22 @@ pub struct QueueArgs {
     #[command(subcommand)]
     pub command: Option<QueueCommand>,
     /// Print the queue as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[expect(clippy::struct_excessive_bools, reason = "clap flags")]
+pub struct TasksArgs {
+    /// The Agent Ready tasks that no one started.
+    #[arg(long)]
+    pub ready: bool,
+    /// The Agent Error tasks.
+    #[arg(long)]
+    pub error: bool,
+    /// Open tasks of the routed projects with no agent label that no task names in next:.
+    #[arg(long)]
+    pub orphan: bool,
     #[arg(long)]
     pub json: bool,
 }

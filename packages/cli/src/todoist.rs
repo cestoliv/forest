@@ -55,6 +55,8 @@ pub trait Api: Send + Sync {
     fn task(&self, task_id: &str) -> Result<Option<Task>>;
     fn close(&self, task_id: &str) -> Result<()>;
     fn project_tasks(&self, project_id: &str) -> Result<Vec<Task>>;
+    /// Tasks of the project completed in the last 89 days, the most Todoist gives in one query.
+    fn completed_tasks(&self, project_id: &str) -> Result<Vec<Task>>;
     fn projects(&self) -> Result<Vec<Project>>;
 }
 
@@ -66,6 +68,7 @@ pub struct Client {
 
 #[derive(Deserialize)]
 struct Page<T> {
+    #[serde(alias = "items")]
     results: Vec<T>,
     next_cursor: Option<String>,
 }
@@ -202,6 +205,18 @@ impl Api for Client {
         self.paginate(&format!("/tasks?project_id={}", encode(project_id)))
     }
 
+    fn completed_tasks(&self, project_id: &str) -> Result<Vec<Task>> {
+        let now = jiff::Timestamp::now();
+        let since = now.checked_sub(jiff::SignedDuration::from_hours(89 * 24))?;
+        let fmt = |t: jiff::Timestamp| encode(&t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+        self.paginate(&format!(
+            "/tasks/completed/by_completion_date?project_id={}&since={}&until={}",
+            encode(project_id),
+            fmt(since),
+            fmt(now.checked_add(jiff::SignedDuration::from_hours(1))?),
+        ))
+    }
+
     fn projects(&self) -> Result<Vec<Project>> {
         self.paginate("/projects")
     }
@@ -285,11 +300,7 @@ pub fn parse_fields(description: &str) -> Fields {
         if key != "next" && key != "epic" {
             break;
         }
-        let ids: Vec<String> = rest
-            .split(',')
-            .filter_map(|v| v.trim().rsplit(['/', '-']).next().map(String::from))
-            .filter(|v| !v.is_empty())
-            .collect();
+        let ids: Vec<String> = rest.split(',').filter_map(id_of).collect();
         if key == "next" {
             f.next.extend(ids);
         } else {
@@ -297,6 +308,15 @@ pub fn parse_fields(description: &str) -> Fields {
         }
     }
     f
+}
+
+/// A task id, or the id at the end of a pasted task URL.
+pub fn id_of(v: &str) -> Option<String> {
+    v.trim()
+        .rsplit(['/', '-'])
+        .next()
+        .filter(|v| !v.is_empty())
+        .map(String::from)
 }
 
 /// Complete `task_id` for merged `pr`, mark each open `next:` task Ready, and close the
@@ -430,6 +450,7 @@ pub mod fake {
     pub struct FakeApi {
         pub tasks: Mutex<BTreeMap<String, Task>>,
         pub log: Mutex<Vec<String>>,
+        pub projects: Mutex<Vec<Project>>,
     }
 
     impl FakeApi {
@@ -496,8 +517,18 @@ pub mod fake {
                 .cloned()
                 .collect())
         }
+        fn completed_tasks(&self, project: &str) -> Result<Vec<Task>> {
+            Ok(self
+                .tasks
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|t| t.checked && t.project_id == project)
+                .cloned()
+                .collect())
+        }
         fn projects(&self) -> Result<Vec<Project>> {
-            Ok(Vec::new())
+            Ok(self.projects.lock().unwrap().clone())
         }
     }
 }
