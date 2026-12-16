@@ -1,0 +1,33 @@
+# A version bump in packages/cli/Cargo.toml that reaches main starts the dist release
+# for v<version>. workflow_dispatch is used because a tag pushed with GITHUB_TOKEN does
+# not trigger other workflows.
+name: Release wt
+
+on:
+  push:
+    branches: [main]
+    paths: [packages/cli/Cargo.toml]
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Start the release when v<version> has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/cli/Cargo.toml | head -n 1)
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released."
+            exit 0
+          fi
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$tag"
+          echo "Started the release of $tag."

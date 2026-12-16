@@ -25,3 +25,4 @@ DerivedData/
 
 # Zed editor settings
 .zed/
+/target/

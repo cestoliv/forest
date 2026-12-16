@@ -1,0 +1,20 @@
+---
+source: src/tui/view.rs
+expression: render(&a)
+---
+" wt   queue ● next 14:10  prune ● next 14:05                                                        "
+" [1] Worktrees (3) │ [2] Queue (3) │ [3] Prune (1) │ [4] Log                                        "
+"▶ Fix login redirect                       app              ready                                   "
+"  Add CSV export                           api              held: repo at cap (2/2)                 "
+"  Nightly report                           app              later: 2026-12-16                       "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"13:59:00 ✓ Removed app/old                                                                          "
+"s start selected · S start next · r refresh · t/T timers · ? help · q quit                          "

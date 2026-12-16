@@ -1,0 +1,20 @@
+---
+source: src/tui/view.rs
+expression: render(&a)
+---
+" wt   queue ● next 14:10  prune ● next 14:05                                                        "
+" [1] Worktrees (3) │ [2] Queue (3) │ [3] Prune (1) │ [4] Log                                        "
+"▶ api/export                            ╭ api/export ──────────────────────────────────────────────╮"
+"          ╭ api/export ──────────────────────────────────────────────────────────────────╮         │"
+"          │Reason   merged (patch in origin/main)                                        │         │"
+"          │PR       none found                                                           │ays ago  │"
+"          │Commits  0 ahead of origin/main · last commit 2 days ago                      │         │"
+"          │Path     /d/api-export                                                        │         │"
+"          │State    clean                                                                │         │"
+"          │                                                                              │         │"
+"          │Remove this worktree?                                                         │         │"
+"          │[Y/n]  Esc cancels                                                            │         │"
+"          ╰──────────────────────────────────────────────────────────────────────────────╯         │"
+"                                        ╰──────────────────────────────────────────────────────────╯"
+"13:59:00 ✓ Removed app/old                                                                          "
+"p prune · P prune all · x dismiss · b prune a branch · r check now · ? help · q quit                "
