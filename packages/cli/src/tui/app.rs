@@ -116,6 +116,7 @@ pub enum Effect {
     Create,
     Agent,
     StartTask(Option<String>),
+    Chain(String),
     PruneOne(Box<Candidate>),
     PruneAll(Vec<Candidate>),
     PruneBranch,
@@ -497,6 +498,10 @@ fn pane_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
             Some(id) => app.start("starting a task", Effect::StartTask(Some(id)), now),
             None => Vec::new(),
         },
+        (Pane::Queue, KeyCode::Char('c')) => match app.queue.get(i).map(|q| q.task.id.clone()) {
+            Some(id) => app.start("reading the chain", Effect::Chain(id), now),
+            None => Vec::new(),
+        },
         (Pane::Queue, KeyCode::Char('S')) if app.todoist => {
             app.start("starting a task", Effect::StartTask(None), now)
         }
@@ -741,6 +746,25 @@ mod tests {
         );
         assert_eq!(a.worktrees, Vec::<Worktree>::new());
         assert_eq!(fx, vec![Effect::LoadWorktrees, Effect::LoadQueue]);
+    }
+
+    #[test]
+    fn c_on_the_queue_reads_the_chain_of_the_selected_task() {
+        let mut a = app();
+        a.pane = Pane::Queue;
+        a.queue = vec![QueueRow {
+            task: Task {
+                id: "T1".into(),
+                ..Task::default()
+            },
+            due: true,
+            repo: None,
+            hold: None,
+        }];
+        assert_eq!(
+            update(&mut a, key(KeyCode::Char('c')), &now()),
+            vec![Effect::Chain("T1".into())]
+        );
     }
 
     #[test]

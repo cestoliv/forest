@@ -38,6 +38,7 @@ use `#[expect(lint, reason = "...")]`. Tests may `unwrap` (`clippy.toml`).
 | `procs.rs` | Finds and kills processes that run from a worktree. |
 | `prune.rs` | The four signals, the card, the delete flow, pull main, `prune <branch>`, `prune --self`. |
 | `todoist.rs` | REST v1 client (`Api` trait, ureq), task fields, finish after prune. `fake::FakeApi` for tests. |
+| `chain.rs` | `wt chain` (the `next:` tree, its problems) and the lists of `wt tasks` (orphans). |
 | `dispatch.rs` | Routing, due gate, caps, one tick, `queue start`, the watcher lock. |
 | `usage.rs` | Claude usage fetch and the gate. |
 | `watch.rs` | Headless watch loop and the log file. |

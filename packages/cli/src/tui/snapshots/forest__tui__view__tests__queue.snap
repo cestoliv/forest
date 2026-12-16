@@ -17,4 +17,4 @@ expression: render(&a)
 "                                                                                                    "
 "                                                                                                    "
 "13:59:00 ✓ Removed app/old                                                                          "
-"s start selected · S start next · r refresh · t/T timers · ? help · q quit                          "
+"s start selected · S start next · c chain · r refresh · t/T timers · ? help · q quit                "

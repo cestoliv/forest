@@ -1,3 +1,4 @@
+pub mod chain;
 pub mod cli;
 pub mod config;
 pub mod dispatch;
@@ -78,6 +79,8 @@ async fn run_command(cli: Cli, notice: Option<String>) -> Result<ExitCode> {
         }
         Some(Command::Watch(_)) => tui::run(true, notice).await?,
         Some(Command::Queue(a)) => queue_command(&a, &ui)?,
+        Some(Command::Chain { task, json }) => chain_command(&task, json)?,
+        Some(Command::Tasks(a)) => tasks_command(&a)?,
         Some(Command::Update { check: true }) => {
             update::check(&ui).await?;
         }
@@ -125,12 +128,77 @@ fn prune_command(a: &cli::PruneArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn queue_command(a: &cli::QueueArgs, ui: &dyn Ui) -> Result<()> {
-    let config = Config::load()?;
+fn todoist_client(config: &Config) -> Result<(&config::TodoistConfig, todoist::Client)> {
     let Some(t) = config.todoist.as_ref() else {
         bail!("Todoist is not configured. Add a [todoist] table with `wt config`.");
     };
-    let api = todoist::Client::from_config(t)?;
+    Ok((t, todoist::Client::from_config(t)?))
+}
+
+fn chain_command(task: &str, json: bool) -> Result<()> {
+    let config = Config::load()?;
+    let (t, api) = todoist_client(&config)?;
+    let id = todoist::id_of(task).context("No task id given.")?;
+    let c = chain::chain(&api, &t.labels, &id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&c)?);
+    } else {
+        for l in chain::render(&c) {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
+fn tasks_command(a: &cli::TasksArgs) -> Result<()> {
+    let config = Config::load()?;
+    let (t, api) = todoist_client(&config)?;
+    let all = !(a.ready || a.error || a.orphan);
+    let l = &t.labels;
+    let mut lists = Vec::new();
+    if all || a.ready {
+        let now = jiff::ZonedDateTime::now();
+        let ready = dispatch::queue(&api, t, &now)?.into_iter().map(|i| i.task);
+        lists.push(("ready", l.ready.as_str(), ready.collect()));
+    }
+    if all || a.error {
+        lists.push(("error", l.error.as_str(), chain::labelled(&api, &l.error)?));
+    }
+    if all || a.orphan {
+        lists.push(("orphan", "Orphans", chain::orphans(&api, t)?));
+    }
+    if a.json {
+        let out: serde_json::Map<String, serde_json::Value> = lists
+            .iter()
+            .map(|(key, _, tasks): &(&str, &str, Vec<todoist::Task>)| {
+                let rows = tasks
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "id": t.id,
+                            "title": t.content,
+                            "url": todoist::task_url(&t.id),
+                        })
+                    })
+                    .collect();
+                ((*key).to_string(), serde_json::Value::Array(rows))
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    for (_, title, tasks) in &lists {
+        println!("{title} ({})", tasks.len());
+        for t in tasks {
+            println!("  {:<18} {}", t.id, t.content);
+        }
+    }
+    Ok(())
+}
+
+fn queue_command(a: &cli::QueueArgs, ui: &dyn Ui) -> Result<()> {
+    let config = Config::load()?;
+    let (t, api) = todoist_client(&config)?;
     let now = jiff::ZonedDateTime::now();
     if let Some(cli::QueueCommand::Start { task_id }) = &a.command {
         let spawn = |j: &dispatch::Job| dispatch::spawn_agent(&config, j);

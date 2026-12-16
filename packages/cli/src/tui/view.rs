@@ -73,7 +73,9 @@ fn hints(app: &App) -> &'static str {
         Pane::Worktrees => {
             "Enter open · d delete · c create · a agent · / filter · r refresh · t/T timers · ? help · q quit"
         }
-        Pane::Queue => "s start selected · S start next · r refresh · t/T timers · ? help · q quit",
+        Pane::Queue => {
+            "s start selected · S start next · c chain · r refresh · t/T timers · ? help · q quit"
+        }
         Pane::Prune => {
             "p prune · P prune all · x dismiss · b prune a branch · r check now · ? help · q quit"
         }
@@ -320,6 +322,7 @@ T           prune timer on/off
 
 Worktrees   Enter open · d delete · c create · a agent · / filter
 Queue       s start selected · S start next (skips the usage gate and caps)
+            c show the chain of the selected task in the log
 Prune       p prune · P prune all · x dismiss · b prune a branch by name
 
 Dialogs     y / n · Enter default · Esc cancel
@@ -335,7 +338,7 @@ fn dialog(d: &Dialog, f: &mut Frame, _now: &Zoned) {
     };
     match d {
         Dialog::Help => {
-            let r = centered(area, 78, 15);
+            let r = centered(area, 78, 16);
             f.render_widget(Clear, r);
             f.render_widget(Paragraph::new(HELP).block(block(" Keys ")), r);
         }

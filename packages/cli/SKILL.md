@@ -16,7 +16,8 @@ labelled Agent Ready.
   and names the flag to pass.
 - `wt` and `wt watch` open a full-screen TUI. Do not run them. Use `wt watch --headless` for a
   long-running watcher.
-- Messages go to stderr. Data (`wt count --json`, `wt queue --json`, `wt config --path`) goes to
+- Messages go to stderr. Data (`wt count --json`, `wt queue --json`, `wt tasks --json`, `wt chain --json`,
+  `wt config --path`) goes to
   stdout.
 - `wt` only knows the repos in its config. Add one with `wt repo add <path>`.
 
@@ -74,6 +75,21 @@ the branch came from the Todoist queue and its pull request merged, `wt` complet
 the next due task, or the given one, now. It skips the usage gate and the worktree caps, and keeps
 the routing and the labels. Both need a `[todoist]` table and `TODOIST_API_TOKEN` or
 `todoist.token_command`.
+
+### `wt chain <task> [--json]`
+
+Shows the `next:` tree of an epic or a chain, with the status of each task (done, working, ready,
+error, waiting), and says whether the chain is complete. `<task>` is an epic, any task of the chain,
+or a task URL. It lists the problems: a `next:` id that does not exist, a task done before the task
+that names it, and an open task with no Agent Ready label that no task names. Use it to confirm that
+an epic is done. Completed tasks older than 89 days show only through a `next:` link.
+
+### `wt tasks [--ready] [--error] [--orphan] [--json]`
+
+Lists the Agent Ready tasks no one started, the Agent Error tasks, and the orphans. An orphan is an
+open task of a project that a `[[todoist.rules]]` entry routes, with no Ready, Working or Error label,
+that no task names in `next:`, and that is not an epic or a parent. The flags combine. No flag lists
+all three. `--json` prints an object with one array per list (`ready`, `error`, `orphan`).
 
 ### `wt watch --headless [--no-dispatch] [--no-prune]`
 
