@@ -64,3 +64,5 @@ jobs:
         with:
           files: dist/*.shell-extension.zip
           generate_release_notes: true
+          # The wt installer URL reads releases/latest, so it must stay a wt release.
+          make_latest: false

@@ -20,28 +20,43 @@ jobs:
           filters: |
             cli:
               - 'packages/cli/**'
+              - 'dist-workspace.toml'
             ide:
               - 'apps/ide-toggler/**'
 
   cli:
     needs: changes
     if: needs.changes.outputs.cli == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: packages/cli
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: packages/cli/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/cli
+      - uses: taiki-e/install-action@nextest
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo nextest run
+
+  cli-deny:
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: packages/cli/Cargo.toml
 
   ide-toggler-macos:
     needs: changes
@@ -88,13 +103,13 @@ jobs:
   ci-ok:
     # Single required status check. Passes only if no needed job failed or was
     # cancelled; skipped area jobs (unchanged paths) count as success.
-    needs: [cli, ide-toggler-macos, ide-toggler-linux]
+    needs: [cli, cli-deny, ide-toggler-macos, ide-toggler-linux]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify no upstream job failed
         run: |
-          r='${{ needs.cli.result }} ${{ needs.ide-toggler-macos.result }} ${{ needs.ide-toggler-linux.result }}'
+          r='${{ needs.cli.result }} ${{ needs.cli-deny.result }} ${{ needs.ide-toggler-macos.result }} ${{ needs.ide-toggler-linux.result }}'
           echo "results: $r"
           for x in $r; do
             if [ "$x" = "failure" ] || [ "$x" = "cancelled" ]; then
