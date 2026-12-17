@@ -101,8 +101,8 @@ jobs:
           fi
 
   ci-ok:
-    # Single required status check. Passes only if no needed job failed or was
-    # cancelled; skipped area jobs (unchanged paths) count as success.
+    # Single required status check. Passes only if every needed job succeeded or was
+    # skipped (unchanged paths). A job with no runner ends as "abandoned", so allowlist.
     needs: [cli, cli-deny, ide-toggler-macos, ide-toggler-linux]
     if: always()
     runs-on: ubuntu-latest
@@ -112,7 +112,7 @@ jobs:
           r='${{ needs.cli.result }} ${{ needs.cli-deny.result }} ${{ needs.ide-toggler-macos.result }} ${{ needs.ide-toggler-linux.result }}'
           echo "results: $r"
           for x in $r; do
-            if [ "$x" = "failure" ] || [ "$x" = "cancelled" ]; then
+            if [ "$x" != "success" ] && [ "$x" != "skipped" ]; then
               echo "::error::a required job did not pass ($x)"; exit 1
             fi
           done
