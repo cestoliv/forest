@@ -1,6 +1,7 @@
 # A version bump in packages/cli/Cargo.toml that reaches main starts the dist release
-# for v<version>. workflow_dispatch is used because a tag pushed with GITHUB_TOKEN does
-# not trigger other workflows.
+# for v<version>, then reruns its failed jobs: GitHub can fail to give a job a macOS runner.
+# workflow_dispatch is used because a tag pushed with GITHUB_TOKEN does not trigger
+# other workflows.
 name: Release wt
 
 on:
@@ -15,19 +16,50 @@ permissions:
 jobs:
   dispatch:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Start the release when v<version> has none
-        env:
-          GH_TOKEN: ${{ github.token }}
+        id: start
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/cli/Cargo.toml | head -n 1)
           tag="v$version"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$tag" >/dev/null 2>&1; then
             echo "$tag is already released."
             exit 0
           fi
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$tag"
-          echo "Started the release of $tag."
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run release.yml --ref main -f tag="$tag"
+          for _ in $(seq 30); do
+            run=$(gh run list --workflow release.yml --event workflow_dispatch --created ">=$since" \
+              --json databaseId -q '.[-1].databaseId')
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::error::Started the release of $tag, but found no run of release.yml."
+            exit 1
+          fi
+          echo "Started the release of $tag: run $run."
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Wait for the release and rerun its failed jobs
+        if: steps.start.outputs.run
+        env:
+          RUN: ${{ steps.start.outputs.run }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh run watch "$RUN" --exit-status --compact --interval 60 >/dev/null; then
+              echo "Attempt $attempt of run $RUN passed."
+              exit 0
+            fi
+            echo "::warning::Attempt $attempt of run $RUN failed."
+            [ "$attempt" = 3 ] && break
+            gh run rerun "$RUN" --failed
+            until [ "$(gh run view "$RUN" --json status -q .status)" != completed ]; do sleep 5; done
+          done
+          echo "::error::Run $RUN failed 3 times. To retry, run: gh run rerun $RUN --failed"
+          exit 1
