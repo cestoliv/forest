@@ -17,7 +17,7 @@ cargo deny check                        # licenses, advisories, sources
 cargo insta review                      # after a snapshot changed
 ```
 
-CI runs the first four on ubuntu and macos, and `cargo deny` in its own job. Exceptions to a lint
+CI runs the first four on ubuntu and macos (Intel), and `cargo deny` in its own job. Exceptions to a lint
 use `#[expect(lint, reason = "...")]`. Tests may `unwrap` (`clippy.toml`).
 
 ## Layout
@@ -170,9 +170,12 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
   three attempts in total. GitHub can fail to give a job a macOS runner: the job shows "not acquired
   by Runner of type hosted" and is cancelled after about 15 minutes. That limit is GitHub's, so no
   `timeout-minutes` changes it. A rerun keeps the jobs that passed.
-- dist picks the runners: `macos-15` for `aarch64-apple-darwin`, `macos-15-intel` for
-  `x86_64-apple-darwin`. Every arm64 label (`macos-14`, `macos-15`, `macos-latest`) uses the same
-  pool, and GitHub retires the Intel images in 2027, so a label change does not avoid the shortage.
+- Both Apple targets build on `macos-15-intel`, set in `[dist.github-custom-runners]`. That runner
+  cross-compiles `aarch64-apple-darwin`, so no CI job runs the arm64 binary. Every arm64 label
+  (`macos-14`, `macos-15`, `macos-latest`) uses one pool, which often has no free runner. GitHub
+  retires the Intel images in 2027: move both targets, and the `cli` job of `ci.yml`, before then.
+- To test the release build of a branch, run `gh workflow run release.yml --ref <branch> -f tag=dry-run`.
+  It uploads the archives to the run and publishes nothing.
 - When the three attempts fail, run `gh run rerun <run> --failed`. The error in the `Release wt`
   run names the run. To start over, rerun `Release wt`: it starts a new release run when the tag
   has no GitHub Release.
