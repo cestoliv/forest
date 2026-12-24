@@ -1,85 +1,41 @@
-//! The interactive app: one `select!` loop over keys, timers and effect results. Every
-//! git, forge, Orca and Todoist call runs on a blocking worker and comes back as an
-//! `Action`, so a timer fires even while a dialog waits for an answer.
+//! The interactive app: one `select!` loop over keys, the mouse, timers and effect
+//! results. Every git, forge, Orca and Todoist call runs on a blocking worker and comes
+//! back as an `Action`, so a timer fires even while a dialog waits for an answer.
 
 pub mod app;
 pub mod config;
+mod jobs;
+pub mod layout;
+pub mod log;
+mod terminal;
 pub mod view;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use jiff::ZonedDateTime as Zoned;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 
-use self::app::{Action, App, Candidate, Dialog, Effect, QueueRow, update};
-use crate::config::{Config, expand_home};
+use self::app::{Action, App, Candidate, Effect, QueueRow, RepoRows, update};
+use self::jobs::{ChannelUi, Slots};
+use crate::config::{Config, ConfigDoc, TuiConfig, config_path, expand_home};
 use crate::dispatch::{self, Ctx, Lock};
 use crate::launcher::{self, Focus, Target};
-use crate::prune::{self, DeleteOptions, Outcome};
-use crate::ui::{Answer, Level, Ui};
+use crate::prune::{self, Outcome};
+use crate::ui::{Level, Ui};
 use crate::worktree::{self, VALID_MODES};
-use crate::{forge, repo, todoist, usage, watch};
+use crate::{forge, git, repo, todoist, usage, watch};
 
-/// A `Ui` for flows on a worker thread: lines go to the log pane and the log file,
-/// questions become dialogs, and the worker blocks until the answer comes back.
-struct ChannelUi(UnboundedSender<Action>);
-
-impl ChannelUi {
-    fn ask<T>(&self, make: impl FnOnce(mpsc::Sender<T>) -> Dialog) -> Option<T> {
-        let (tx, rx) = mpsc::channel();
-        self.0.send(Action::Ask(make(tx))).ok()?;
-        rx.recv().ok()
-    }
-}
-
-impl Ui for ChannelUi {
-    fn report(&self, level: Level, msg: &str) {
-        watch::log_file(msg);
-        let _ = self.0.send(Action::Log(level, msg.to_string()));
-    }
-    fn interactive(&self) -> bool {
-        true
-    }
-    fn confirm(&self, msg: &str, default: bool) -> Answer {
-        self.ask(|reply| Dialog::Confirm {
-            question: msg.to_string(),
-            note: None,
-            default,
-            reply,
-        })
-        .unwrap_or(Answer::Cancel)
-    }
-    fn select(&self, msg: &str, options: &[String], default: usize) -> Option<usize> {
-        self.ask(|reply| Dialog::Select {
-            title: msg.to_string(),
-            options: options.to_vec(),
-            selected: default,
-            reply,
-        })
-        .flatten()
-    }
-    fn input(&self, msg: &str, initial: &str) -> Option<String> {
-        self.ask(|reply| Dialog::Input {
-            title: msg.to_string(),
-            value: initial.to_string(),
-            reply,
-        })
-        .flatten()
-    }
-    fn note(&self, title: &str, body: &str) {
-        let _ = self
-            .0
-            .send(Action::Note(title.to_string(), body.to_string()));
-    }
-}
+/// How many waiting results one frame takes in: a flood of output lines redraws once.
+const PER_FRAME: usize = 5000;
 
 pub async fn run(watch_mode: bool, update_notice: Option<String>) -> Result<()> {
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -95,6 +51,8 @@ pub async fn run(watch_mode: bool, update_notice: Option<String>) -> Result<()> 
         config.watch.poll_every,
         config.watch.prune_every,
     );
+    app.panes = config.tui.panes;
+    app.hide_default = config.tui.hide_default_branch;
     app.update_notice = update_notice;
     let (tx, mut rx) = unbounded_channel();
 
@@ -120,58 +78,100 @@ pub async fn run(watch_mode: bool, update_notice: Option<String>) -> Result<()> 
     let (mut poll, mut scan) = (every(app.poll_every), every(app.prune_every));
     let mut redraw = interval(Duration::from_secs(1));
     redraw.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut events = EventStream::new();
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
 
-    for e in [Effect::LoadWorktrees, Effect::LoadQueue] {
-        spawn(e, &tx, todoist);
-    }
-    let mut terminal = ratatui::init();
+    let slots = Slots::new();
+    let start = |effects: Vec<Effect>| {
+        for e in effects {
+            spawn(e, &tx, &slots);
+        }
+    };
+    start(app.start_effects());
+    let mut terminal = terminal::enter();
+    let size = terminal.size()?;
+    update(
+        &mut app,
+        Action::Resize(size.width, size.height),
+        &Zoned::now(),
+    );
+    let mut input = input();
     let result = loop {
         if let Err(e) = terminal.draw(|f| view::view(&app, f, &Zoned::now())) {
             break Err(e.into());
         }
-        let action = tokio::select! {
-            ev = events.next() => match ev {
-                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => Action::Key(k),
-                Some(Ok(_)) => continue,
+        let first = tokio::select! {
+            // Keys come before a flood of results.
+            biased;
+            ev = input.recv() => match ev {
+                Some(Ok(a)) => a,
                 Some(Err(e)) => break Err(e.into()),
                 None => break Ok(()),
             },
+            _ = term.recv() => break Ok(()),
+            _ = hangup.recv() => break Ok(()),
             Some(a) = rx.recv() => a,
             _ = poll.tick() => Action::PollTimer,
             _ = scan.tick() => Action::PruneTimer,
             _ = redraw.tick() => continue,
         };
-        for e in update(&mut app, action, &Zoned::now()) {
-            spawn(e, &tx, todoist);
+        let now = Zoned::now();
+        start(update(&mut app, first, &now));
+        for _ in 0..PER_FRAME {
+            let next = match input.try_recv() {
+                Ok(Ok(a)) => a,
+                _ => match rx.try_recv() {
+                    Ok(a) => a,
+                    Err(_) => break,
+                },
+            };
+            start(update(&mut app, next, &now));
         }
         if app.quit {
             break Ok(());
         }
     };
-    ratatui::restore();
+    terminal::leave();
     prune::warn_if_cwd_removed(&app.cwd, &crate::ui::CliUi::default());
     result
 }
 
-fn spawn(effect: Effect, tx: &UnboundedSender<Action>, todoist: bool) {
-    if matches!(effect, Effect::LoadQueue) && !todoist {
-        return;
-    }
-    let tx = tx.clone();
+/// The terminal events the app handles. The stream has its own task, because it loses its
+/// wake-up when it is polled without waiting.
+fn input() -> tokio::sync::mpsc::UnboundedReceiver<std::io::Result<Action>> {
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        let mut events = EventStream::new();
+        while let Some(ev) = events.next().await {
+            let a = match ev {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => Ok(Action::Key(k)),
+                Ok(Event::Mouse(m)) => Ok(Action::Mouse(m)),
+                Ok(Event::Resize(w, h)) => Ok(Action::Resize(w, h)),
+                Ok(_) => continue,
+                Err(e) => Err(e),
+            };
+            if tx.send(a).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn spawn(effect: Effect, tx: &UnboundedSender<Action>, slots: &Arc<Slots>) {
+    let (tx, slots) = (tx.clone(), Arc::clone(slots));
     tokio::task::spawn_blocking(move || {
-        let ui = ChannelUi(tx.clone());
         let mut finish = Finish(tx.clone(), completion(&effect));
         let config = match Config::load() {
             Ok(c) => c,
             Err(e) => {
-                ui.error(&format!("✗ {e:#}"));
+                ChannelUi::new(tx).error(&format!("✗ {e:#}"));
                 return;
             }
         };
         match effect {
             Effect::LoadWorktrees => {
-                let _ = tx.send(Action::Worktrees(repo::all_worktrees(&config)));
+                finish.1 = Some(Action::WorktreesDone(Some(load_worktrees(&config, &tx))));
             }
             Effect::LoadQueue => {
                 let _ = tx.send(Action::Queue(
@@ -180,13 +180,13 @@ fn spawn(effect: Effect, tx: &UnboundedSender<Action>, todoist: bool) {
             }
             Effect::Poll => {
                 if let Err(e) = poll(&config, &tx) {
-                    ui.error(&format!("✗ Tick error: {e:#}"));
+                    ChannelUi::new(tx).error(&format!("✗ Tick error: {e:#}"));
                 }
             }
             Effect::PruneScan => {
                 let items = repo::all_worktrees(&config);
                 let cands = prune::candidates(&items);
-                prune::fetch_repos(&cands, &config, &ui);
+                prune::fetch_repos(&cands, &config, &ChannelUi::new(tx.clone()));
                 prune::scan(&cands, &config, &forge::default_runner, |wt, m| {
                     tx.send(Action::PruneFound(Box::new(Candidate {
                         wt: wt.clone(),
@@ -195,26 +195,87 @@ fn spawn(effect: Effect, tx: &UnboundedSender<Action>, todoist: bool) {
                     .is_ok()
                 });
             }
+            Effect::Prune(job) => {
+                let outcome = jobs::prune(&job, &config, &forge::default_runner, &slots, &tx);
+                finish.1 = Some(Action::JobDone(job.id, outcome));
+            }
+            Effect::Pull(tag, repo) => jobs::pull(tag, &repo, &config, &slots, &tx),
             user => {
-                let removed = user_op(user, &config, &ui);
-                if finish.1.is_some() {
-                    finish.1 = Some(Action::Done { removed });
+                let ui = ChannelUi::new(tx.clone());
+                if let Err(e) = user_op(user, &config, &tx, &ui) {
+                    ui.error(&format!("✗ {e:#}"));
                 }
             }
         }
     });
 }
 
+/// Reads every repo in parallel and sends each as soon as it is known. Returns the roots.
+fn load_worktrees(config: &Config, tx: &UnboundedSender<Action>) -> Vec<PathBuf> {
+    std::thread::scope(|s| {
+        let workers: Vec<_> = config
+            .repo_paths()
+            .into_iter()
+            .enumerate()
+            .map(|(order, path)| {
+                s.spawn(move || {
+                    let mut worktrees = git::list_worktrees(&path).ok()?;
+                    worktrees.retain(|w| !w.prunable);
+                    let root = worktrees.first()?.repo_root.clone();
+                    let base = config.effective(&root).base_branch;
+                    let rows = RepoRows {
+                        order,
+                        default_branch: git::default_branch(&root, &base),
+                        worktrees,
+                    };
+                    let _ = tx.send(Action::Repo(root.clone(), rows));
+                    Some(root)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|w| w.join().ok().flatten())
+            .collect()
+    })
+}
+
+/// Writes the view settings that differ from the config file, comments kept.
+fn save_view(want: TuiConfig, have: TuiConfig) -> Result<()> {
+    let mut doc = ConfigDoc::open(&config_path()?)?;
+    for (key, want, have) in [
+        ("panes", want.panes, have.panes),
+        (
+            "hide_default_branch",
+            want.hide_default_branch,
+            have.hide_default_branch,
+        ),
+    ] {
+        if want != have {
+            config::set(
+                doc.doc_mut(),
+                &config::Field::bool(&["tui", key]),
+                &want.to_string(),
+            )?;
+        }
+    }
+    doc.save()
+}
+
 /// The action that clears an effect's in-flight marker.
 fn completion(effect: &Effect) -> Option<Action> {
-    match effect {
-        Effect::LoadWorktrees | Effect::LoadQueue | Effect::Open(_) => None,
-        Effect::Poll => Some(Action::PollDone),
-        Effect::PruneScan => Some(Action::PruneDone),
-        _ => Some(Action::Done {
-            removed: Vec::new(),
-        }),
-    }
+    Some(match effect {
+        Effect::LoadWorktrees => Action::WorktreesDone(None),
+        Effect::LoadQueue => Action::QueueDone,
+        Effect::Poll => Action::PollDone,
+        Effect::PruneScan => Action::PruneDone,
+        Effect::Open(_) => Action::OpenDone,
+        Effect::Prune(j) => Action::JobDone(j.id, Outcome::Declined),
+        Effect::Pull(..) => Action::PullDone,
+        Effect::SaveView(v) => Action::ViewSaved(*v),
+        Effect::AskBranch => return None,
+        Effect::Create | Effect::Agent | Effect::StartTask(_) | Effect::Chain(_) => Action::Done,
+    })
 }
 
 /// Sends its action on drop, so an early return or a panic still clears the marker.
@@ -228,9 +289,13 @@ impl Drop for Finish {
     }
 }
 
-/// A user operation: the busy marker clears when it returns. Returns the removed paths.
-fn user_op(effect: Effect, config: &Config, ui: &ChannelUi) -> Vec<PathBuf> {
-    let result = match effect {
+fn user_op(
+    effect: Effect,
+    config: &Config,
+    tx: &UnboundedSender<Action>,
+    ui: &ChannelUi,
+) -> Result<()> {
+    match effect {
         Effect::Open(w) => {
             let cfg = config.effective(&w.repo_root);
             let t = Target {
@@ -240,48 +305,39 @@ fn user_op(effect: Effect, config: &Config, ui: &ChannelUi) -> Vec<PathBuf> {
                 config: &cfg,
             };
             launcher::for_ide(&cfg.ide).open(&t, Focus::Reveal, ui);
-            Ok(())
         }
-        Effect::Delete(w) => {
-            return if prune::delete(&w, config, DeleteOptions::default(), ui) == Outcome::Removed {
-                vec![w.path]
-            } else {
-                Vec::new()
-            };
-        }
-        Effect::PruneOne(c) => return prune_all(config, &[*c], ui),
-        Effect::PruneAll(cs) => return prune_all(config, &cs, ui),
         Effect::Create => worktree::create(
             &worktree::CreateOptions::default(),
             config,
             Focus::Reveal,
             ui,
-        ),
-        Effect::Agent => agent_wizard(config, ui),
-        Effect::StartTask(id) => start_task(config, id.as_deref(), ui),
-        Effect::Chain(id) => todoist_ctx(config)
-            .and_then(|(t, api)| crate::chain::chain(&api, &t.labels, &id))
-            .map(|c| crate::chain::render(&c).iter().for_each(|l| ui.info(l))),
-        Effect::PruneBranch => match ui
-            .input("Branch to prune", "")
-            .filter(|b| !b.trim().is_empty())
-        {
-            Some(b) => {
-                let opts = prune::BranchOptions {
-                    repo: None,
-                    yes: false,
-                    pull: true,
-                };
-                prune::prune_branch(b.trim(), &opts, config, &forge::default_runner, ui).map(drop)
+        )?,
+        Effect::Agent => agent_wizard(config, ui)?,
+        Effect::StartTask(id) => start_task(config, id.as_deref(), ui)?,
+        Effect::Chain(id) => {
+            let (t, api) = todoist_ctx(config)?;
+            let c = crate::chain::chain(&api, &t.labels, &id)?;
+            for l in crate::chain::render(&c) {
+                ui.info(&l);
             }
-            None => Ok(()),
-        },
-        Effect::LoadWorktrees | Effect::LoadQueue | Effect::Poll | Effect::PruneScan => Ok(()),
-    };
-    if let Err(e) = result {
-        ui.error(&format!("✗ {e:#}"));
+        }
+        Effect::AskBranch => {
+            let branch = ui.input("Branch to prune", "").unwrap_or_default();
+            if !branch.trim().is_empty()
+                && let Some(w) = prune::find_branch(branch.trim(), None, config, ui)?
+            {
+                let _ = tx.send(Action::PruneNamed(w));
+            }
+        }
+        Effect::SaveView(v) => save_view(v, config.tui)?,
+        Effect::LoadWorktrees
+        | Effect::LoadQueue
+        | Effect::Poll
+        | Effect::PruneScan
+        | Effect::Prune(_)
+        | Effect::Pull(..) => {}
     }
-    Vec::new()
+    Ok(())
 }
 
 fn todoist_ctx(config: &Config) -> Result<(&crate::config::TodoistConfig, todoist::Client)> {
@@ -408,44 +464,6 @@ fn agent_wizard(config: &Config, ui: &ChannelUi) -> Result<()> {
     Ok(())
 }
 
-/// One confirmation each, the Todoist finish, then a pull of the affected repos.
-fn prune_all(config: &Config, cands: &[Candidate], ui: &ChannelUi) -> Vec<PathBuf> {
-    let mut removed = Vec::new();
-    let mut repos = BTreeSet::new();
-    for c in cands {
-        // The scan can be minutes old: a reopened PR or new work must not get the old card.
-        let Some(m) = prune::check(&c.wt, config, &forge::default_runner) else {
-            ui.warn(&format!(
-                "{} is no longer flagged, skipped.",
-                c.wt.display_name()
-            ));
-            continue;
-        };
-        let d = DeleteOptions {
-            card: Some(&m),
-            ..DeleteOptions::default()
-        };
-        match prune::delete(&c.wt, config, d, ui) {
-            Outcome::Removed => {
-                todoist::finish_pruned(
-                    config.todoist.as_ref(),
-                    c.wt.branch_name(),
-                    m.merged_pr(),
-                    ui,
-                );
-                removed.push(c.wt.path.clone());
-                repos.insert(c.wt.repo_root.clone());
-            }
-            Outcome::Declined => {}
-            Outcome::Cancelled => break,
-        }
-    }
-    if !repos.is_empty() {
-        prune::pull_main_worktrees(&repo::all_worktrees(config), &repos, config, ui);
-    }
-    removed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,15 +480,42 @@ mod tests {
     }
 
     #[test]
-    fn only_marked_effects_complete() {
+    fn the_view_settings_are_saved_with_the_comments_kept() {
+        let mut doc: toml_edit::DocumentMut =
+            "# mine\nrepos = []\n[watch] # often\n".parse().unwrap();
+        config::set(
+            &mut doc,
+            &config::Field::bool(&["tui", "hide_default_branch"]),
+            "true",
+        )
+        .unwrap();
+        let text = doc.to_string();
+        assert!(
+            text.contains("# mine") && text.contains("# often"),
+            "{text}"
+        );
+        let tui = Config::parse(&text).unwrap().tui;
+        assert!(tui.hide_default_branch && !tui.panes);
+    }
+
+    #[test]
+    fn a_failed_worker_still_ends_its_job() {
+        let job = app::Job {
+            id: 7,
+            batch: 7,
+            wt: crate::git::Worktree {
+                path: "/x".into(),
+                branch: None,
+                is_main: false,
+                prunable: false,
+                repo_root: "/r".into(),
+            },
+            kind: app::JobKind::Plain,
+        };
         assert!(matches!(
-            completion(&Effect::PruneScan),
-            Some(Action::PruneDone)
+            completion(&Effect::Prune(Box::new(job))),
+            Some(Action::JobDone(7, Outcome::Declined))
         ));
-        assert!(matches!(
-            completion(&Effect::Create),
-            Some(Action::Done { .. })
-        ));
-        assert!(completion(&Effect::LoadQueue).is_none());
+        assert!(matches!(completion(&Effect::Create), Some(Action::Done)));
     }
 }

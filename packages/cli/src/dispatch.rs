@@ -177,19 +177,11 @@ pub fn dispatch(
         task,
         projects.get(&task.project_id).map(String::as_str),
     ) else {
+        // Another machine can hold the rule for it, so Todoist stays untouched.
         (ctx.log)(&format!(
-            "No routing rule for task {} (project {}).",
+            "No rule here routes task {} (project {}). Left as it is.",
             task.id, task.project_id
         ));
-        ctx.api.comment(
-            &task.id,
-            &format!(
-                "wt: no routing rule matched (project {}). Add a rule or fix labels, then remove the \"{}\" label to retry.",
-                task.project_id, labels.error
-            ),
-        )?;
-        ctx.api
-            .set_labels(&task.id, &add_once(&task.labels, &labels.error))?;
         return Ok(Outcome::NoRoute);
     };
     let branch = branch_name(&t.branch_prefix, &task.content, &task.id);
@@ -272,22 +264,51 @@ pub fn queue(api: &dyn Api, t: &TodoistConfig, now: &Zoned) -> Result<Vec<QueueI
         .collect())
 }
 
-fn project_names(api: &dyn Api) -> BTreeMap<String, String> {
-    api.projects()
-        .unwrap_or_default()
+fn project_names(api: &dyn Api) -> Result<BTreeMap<String, String>> {
+    Ok(api
+        .projects()?
         .into_iter()
         .map(|p| (p.id, p.name))
-        .collect()
+        .collect())
 }
 
-/// One poll: the oldest due task a cap does not hold gets an agent. An idle tick makes
-/// no usage call.
+/// Splits off the tasks no rule here routes: another machine can own them.
+fn routed(
+    items: Vec<QueueItem>,
+    t: &TodoistConfig,
+    projects: &BTreeMap<String, String>,
+) -> (Vec<QueueItem>, usize) {
+    let all = items.len();
+    let mine: Vec<QueueItem> = items
+        .into_iter()
+        .filter(|i| {
+            let name = projects.get(&i.task.project_id).map(String::as_str);
+            route(&t.rules, &i.task, name).is_some()
+        })
+        .collect();
+    let others = all - mine.len();
+    (mine, others)
+}
+
+/// One poll: the oldest due task that a rule routes and no cap holds gets an agent. An idle
+/// tick makes no usage call.
 pub fn tick(
     ctx: &Ctx,
     now: &Zoned,
     fetch_usage: &dyn Fn() -> Option<Snapshot>,
 ) -> Result<Option<Outcome>> {
     let items = queue(ctx.api, ctx.todoist, now)?;
+    if items.is_empty() {
+        (ctx.log)("No Ready tasks to start.");
+        return Ok(None);
+    }
+    let projects = project_names(ctx.api)?;
+    let (items, unrouted) = routed(items, ctx.todoist, &projects);
+    if unrouted > 0 {
+        (ctx.log)(&format!(
+            "Left {unrouted} task(s) that no rule here routes."
+        ));
+    }
     let due: Vec<&Task> = items.iter().filter(|i| i.due).map(|i| &i.task).collect();
     let deferred = items.len() - due.len();
     if due.is_empty() {
@@ -315,7 +336,6 @@ pub fn tick(
             }
         }
     }
-    let projects = project_names(ctx.api);
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut read = |p: &str| {
         seen.entry(p.to_string())
@@ -337,24 +357,25 @@ pub fn tick(
 
 /// `queue start`: the given task, or the oldest due one. Skips the usage gate and caps.
 pub fn start_now(ctx: &Ctx, task_id: Option<&str>, now: &Zoned) -> Result<Outcome> {
+    let projects = project_names(ctx.api)?;
     let task: Task = match task_id {
         Some(id) => ctx
             .api
             .task(id)?
             .filter(|t| !t.checked)
             .with_context(|| format!("No open Todoist task {id}."))?,
-        None => match queue(ctx.api, ctx.todoist, now)?
+        None => match routed(queue(ctx.api, ctx.todoist, now)?, ctx.todoist, &projects)
+            .0
             .into_iter()
             .find(|i| i.due)
         {
             Some(i) => i.task,
-            None => bail!("No Ready task is due."),
+            None => bail!("No Ready task that a rule here routes is due."),
         },
     };
     if task.labels.contains(&ctx.todoist.labels.working) {
         bail!("Task {} already has an agent.", task.id);
     }
-    let projects = project_names(ctx.api);
     dispatch(
         &task,
         ctx,
@@ -609,12 +630,41 @@ mod tests {
     }
 
     #[test]
-    fn no_route_labels_error() {
+    fn unrouted_tasks_stay_untouched_and_do_not_block_routed_ones() {
+        let mut other = task("OTHER", &["Agent Ready"], "2026-01-01");
+        other.project_id = "ELSEWHERE".into();
+        let (r, out) = run(vec![other.clone()], true, None);
+        assert_eq!(out, None);
+        assert_eq!(r.api.get("OTHER").labels, vec!["Agent Ready"]);
+        assert_eq!(r.api.log(), Vec::<String>::new());
+
+        let mine = task("MINE", &["Agent Ready"], "2026-02-01");
+        let (r, out) = run(vec![other, mine], true, None);
+        assert!(matches!(out, Some(Outcome::Started { .. })));
+        assert_eq!(r.api.get("OTHER").labels, vec!["Agent Ready"]);
+        assert_eq!(r.api.get("MINE").labels, vec!["Agent Working"]);
+    }
+
+    #[test]
+    fn a_forced_start_of_an_unrouted_task_writes_nothing() {
         let mut t = task("T", &["Agent Ready"], "");
-        t.project_id = "OTHER".into();
-        let (r, out) = run(vec![t], true, None);
-        assert_eq!(out, Some(Outcome::NoRoute));
-        assert!(r.api.get("T").labels.contains(&"Agent Error".to_string()));
+        t.project_id = "ELSEWHERE".into();
+        let api = FakeApi::with(vec![t]);
+        let config = Config::default();
+        let todoist = TodoistConfig::default();
+        let ctx = Ctx {
+            api: &api,
+            config: &config,
+            todoist: &todoist,
+            spawn: &|_| panic!("no agent may start"),
+            log: &|_| {},
+        };
+        assert_eq!(
+            start_now(&ctx, Some("T"), &now()).unwrap(),
+            Outcome::NoRoute
+        );
+        assert!(start_now(&ctx, None, &now()).is_err());
+        assert_eq!(api.log(), Vec::<String>::new());
     }
 
     #[test]

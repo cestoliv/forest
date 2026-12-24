@@ -361,6 +361,10 @@ impl Launcher for Orca {
 /// Stops the worktree's agent and closes its terminal. Silent and bounded: it only
 /// probes the runtime (never opens Orca) and swallows every failure.
 pub fn stop(worktree: &Path) {
+    // The unit tests run with the developer's PATH, where `orca` is real.
+    if cfg!(test) {
+        return;
+    }
     stop_with(worktree, &Orca::default().runner);
 }
 

@@ -1,7 +1,9 @@
 //! Every `git` call goes through here. Prune signals each answer one narrow question
 //! and fail closed: an error never reads as "merged" or "clean".
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::exec;
@@ -33,6 +35,37 @@ fn git_t(cwd: &Path, args: &[&str], timeout: Option<Duration>) -> Result<String>
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     git_t(cwd, args, None)
+}
+
+const LOCK_RETRIES: u32 = 6;
+
+/// Another git process holds a lock file, or moved a ref under this one.
+fn is_lock_error(stderr: &str) -> bool {
+    stderr.contains(".lock': File exists") || stderr.contains("cannot lock ref")
+}
+
+/// A command that writes the shared refs or the main index of a repo. One runs at a time
+/// per repo in this process, and it retries when another process holds the lock.
+fn git_write(repo_root: &Path, args: &[&str], timeout: Option<Duration>) -> Result<String> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let lock = Arc::clone(
+        LOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(real(repo_root))
+            .or_default(),
+    );
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tries = 0;
+    loop {
+        match git_t(repo_root, args, timeout) {
+            Err(e) if tries < LOCK_RETRIES && is_lock_error(&e.stderr) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100) * tries);
+            }
+            r => return r,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +156,25 @@ pub fn parse_worktree_list(out: &str, repo_root: &Path) -> Vec<Worktree> {
     list
 }
 
+/// The local name of the repo's default branch: what `<remote>/HEAD` points at, else the
+/// configured base branch when it exists.
+pub fn default_branch(repo_root: &Path, base: &str) -> Option<String> {
+    let (remote, base_local) = split_base_ref(base);
+    let head = format!("refs/remotes/{remote}/HEAD");
+    if let Ok(o) = git(repo_root, &["symbolic-ref", "--quiet", &head])
+        && let Some(b) = o.trim().strip_prefix(&format!("refs/remotes/{remote}/"))
+    {
+        return Some(b.to_string());
+    }
+    [
+        format!("refs/remotes/{remote}/{base_local}"),
+        format!("refs/heads/{base_local}"),
+    ]
+    .iter()
+    .any(|r| git(repo_root, &["rev-parse", "--verify", "--quiet", r]).is_ok())
+    .then(|| base_local.to_string())
+}
+
 pub fn last_commit_subject(worktree: &Path) -> String {
     git(worktree, &["log", "-1", "--format=%s"])
         .map(|s| s.trim().to_string())
@@ -136,6 +188,12 @@ pub fn add_worktree(repo_root: &Path, path: &Path, branch: &str, base: Option<&s
         None => git(repo_root, &["worktree", "add", &p, branch]),
     }
     .map(drop)
+}
+
+/// Git unregistered the worktree and its directory is gone. An unreadable list says no.
+fn is_gone(repo_root: &Path, path: &Path) -> bool {
+    !path.exists()
+        && list_worktrees(repo_root).is_ok_and(|l| l.iter().all(|w| w.path.as_path() != path))
 }
 
 /// Refuses the main worktree. With `force`, a removal git still refuses deletes the
@@ -156,6 +214,8 @@ pub fn remove_worktree(repo_root: &Path, path: &Path, force: bool) -> Result<()>
     args.push(&p);
     match git(repo_root, &args) {
         Ok(_) => Ok(()),
+        // `git worktree prune` for a neighbour can unregister this one half way.
+        Err(_) if is_gone(repo_root, path) => Ok(()),
         Err(e) if !force => Err(e),
         Err(_) => {
             if path.exists() {
@@ -165,7 +225,7 @@ pub fn remove_worktree(repo_root: &Path, path: &Path, force: bool) -> Result<()>
                     let _ = std::fs::remove_dir_all(path);
                 }
             }
-            git(repo_root, &["worktree", "prune"]).map(drop)
+            git_write(repo_root, &["worktree", "prune"], None).map(drop)
         }
     }
 }
@@ -284,11 +344,11 @@ pub fn set_upstream(worktree: &Path, branch: &str, remote: &str) {
 }
 
 pub fn fetch(repo_root: &Path, remote: &str) -> Result<()> {
-    git_t(repo_root, &["fetch", remote], Some(FETCH_TIMEOUT)).map(drop)
+    git_write(repo_root, &["fetch", remote], Some(FETCH_TIMEOUT)).map(drop)
 }
 
 pub fn pull_ff_only(worktree: &Path) -> Result<()> {
-    git_t(worktree, &["pull", "--ff-only"], Some(FETCH_TIMEOUT)).map(drop)
+    git_write(worktree, &["pull", "--ff-only"], Some(FETCH_TIMEOUT)).map(drop)
 }
 
 pub fn remote_exists(repo_root: &Path, remote: &str) -> bool {
@@ -418,5 +478,81 @@ mod tests {
             ("origin", "feature/nested")
         );
         assert_eq!(split_base_ref("main"), ("origin", "main"));
+    }
+
+    fn sh(dir: &Path, script: &str) {
+        let o = exec::run(
+            "sh",
+            &[
+                "-ec",
+                &format!("export GIT_CONFIG_GLOBAL=/dev/null; {script}"),
+            ],
+            Some(dir),
+            None,
+        );
+        assert!(o.success(), "{}", o.stderr);
+    }
+
+    #[test]
+    fn the_default_branch_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        sh(
+            dir.path(),
+            "git init -q -b trunk up; cd up
+             git -c user.name=T -c user.email=t@e.x commit -q --allow-empty -m init
+             git branch other; cd ..; git clone -q up app; git init -q -b lone solo",
+        );
+        let app = dir.path().join("app");
+        assert_eq!(
+            default_branch(&app, "origin/main").as_deref(),
+            Some("trunk")
+        );
+        sh(&app, "git remote set-head origin -d");
+        assert_eq!(default_branch(&app, "origin/main"), None);
+        assert_eq!(
+            default_branch(&app, "origin/other").as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            default_branch(&dir.path().join("solo"), "origin/main"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pull_waits_for_the_lock_of_another_git() {
+        let dir = tempfile::tempdir().unwrap();
+        sh(
+            dir.path(),
+            "git init -q -b main up; cd up
+             git -c user.name=T -c user.email=t@e.x commit -q --allow-empty -m init
+             cd ..; git clone -q up app; cd up; echo x > f; git add f
+             git -c user.name=T -c user.email=t@e.x commit -q -m two",
+        );
+        let app = dir.path().join("app");
+        let lock = app.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                std::fs::remove_file(&lock).unwrap();
+            });
+            pull_ff_only(&app).unwrap();
+        });
+        assert!(app.join("f").exists());
+    }
+
+    #[test]
+    fn a_worktree_that_a_neighbour_unregistered_counts_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        sh(
+            dir.path(),
+            "git init -q -b main app; cd app
+             git -c user.name=T -c user.email=t@e.x commit -q --allow-empty -m init
+             git worktree add -q -b x ../x; rm -rf ../x; git worktree prune",
+        );
+        let root = dir.path().canonicalize().unwrap();
+        remove_worktree(&root.join("app"), &root.join("x"), false).unwrap();
+        assert!(remove_worktree(&root.join("app"), &root.join("app"), true).is_err());
     }
 }

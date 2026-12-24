@@ -34,6 +34,10 @@ pub fn log_file(msg: &str) {
 }
 
 fn append(line: &str) {
+    // The unit tests run with the developer's HOME.
+    if cfg!(test) {
+        return;
+    }
     if let Ok(path) = crate::log_path() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

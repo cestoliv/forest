@@ -73,7 +73,8 @@ the branch came from the Todoist queue and its pull request merged, `wt` complet
 
 `wt queue` lists the Agent Ready tasks with their due state and routed repo. `wt queue start` starts
 the next due task, or the given one, now. It skips the usage gate and the worktree caps, and keeps
-the routing and the labels. Both need a `[todoist]` table and `TODOIST_API_TOKEN` or
+the routing and the labels. A task that no rule of this computer routes shows as `unrouted` (`repo` is
+null in the JSON) and is never changed, because another computer can own it. Both need a `[todoist]` table and `TODOIST_API_TOKEN` or
 `todoist.token_command`.
 
 ### `wt chain <task> [--json]`
@@ -93,7 +94,8 @@ all three. `--json` prints an object with one array per list (`ready`, `error`, 
 
 ### `wt watch --headless [--no-dispatch] [--no-prune]`
 
-Polls the queue every `watch.poll_every` and starts at most one agent per tick. Checks for prune
+Polls the queue every `watch.poll_every` and starts at most one agent per tick. Leaves the unrouted
+tasks alone. Checks for prune
 candidates every `watch.prune_every` and logs them. It never removes a worktree. Logs go to stderr
 and `~/.local/state/wt/wt.log`. One watcher per machine (a lock file).
 
@@ -127,6 +129,10 @@ setup_commands = ["pnpm install"]
 [watch]
 prune_every = "5m"
 poll_every = "10m"
+
+[tui]                       # the look of the screen, also set by its v and h keys
+panes = false               # every tab at once, as panes
+hide_default_branch = false # leave out the worktrees on the default branch
 
 [todoist]                   # optional: turns the queue on
 token_command = "security find-generic-password -s todoist -w"

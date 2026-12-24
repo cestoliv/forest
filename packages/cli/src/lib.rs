@@ -213,6 +213,9 @@ fn queue_command(a: &cli::QueueArgs, ui: &dyn Ui) -> Result<()> {
         let _held = dispatch::Lock::dispatch(ctx.log)?;
         return match dispatch::start_now(&ctx, task_id.as_deref(), &now)? {
             dispatch::Outcome::Started { .. } => Ok(()),
+            dispatch::Outcome::NoRoute => {
+                bail!("The task did not start: no rule in `todoist.rules` matches it.")
+            }
             other => bail!("The task did not start ({other:?})."),
         };
     }
@@ -256,7 +259,7 @@ fn queue_command(a: &cli::QueueArgs, ui: &dyn Ui) -> Result<()> {
         };
         let repo = r["repo"]
             .as_str()
-            .map_or_else(|| "no route".into(), |p| format!("→ {p}"));
+            .map_or_else(|| "unrouted".into(), |p| format!("→ {p}"));
         println!("{:<18} {:<22} {}  {repo}", s("id"), when, s("title"));
     }
     Ok(())

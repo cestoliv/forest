@@ -5,14 +5,22 @@ use anyhow::{Context, Result, bail};
 use crate::config::{Config, ConfigDoc, config_path, expand_home, tildify};
 use crate::git::{self, Worktree};
 
-/// Every worktree of every known repo. A repo that fails to read is skipped.
+/// Every worktree of every known repo, all repos read in parallel. A repo that fails to
+/// read is skipped.
 pub fn all_worktrees(config: &Config) -> Vec<Worktree> {
-    config
-        .repo_paths()
-        .iter()
-        .flat_map(|r| git::list_worktrees(r).unwrap_or_default())
-        .filter(|w| !w.prunable)
-        .collect()
+    let read = |r: &PathBuf| git::list_worktrees(r).unwrap_or_default();
+    std::thread::scope(|s| {
+        let repos = config.repo_paths();
+        let workers: Vec<_> = repos
+            .into_iter()
+            .map(|r| s.spawn(move || read(&r)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .filter(|w| !w.prunable)
+            .collect()
+    })
 }
 
 pub fn add(path: Option<&Path>) -> Result<PathBuf> {
