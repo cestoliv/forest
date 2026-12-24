@@ -10,3 +10,8 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-
 install-path = "CARGO_HOME"
 install-updater = false
 dispatch-releases = true
+
+# GitHub often has no free arm64 macOS runner, so the Intel runner cross-compiles that target.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"
+x86_64-apple-darwin = "macos-15-intel"

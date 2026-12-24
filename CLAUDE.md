@@ -34,7 +34,7 @@ docs/                   monorepo-level planning docs, not per-tool documentation
   manual build (`scripts/make_app.sh`).
 - **CI** (`.github/workflows/ci.yml`) is one path-aware workflow. A `changes` job filters on
   `packages/cli/**` and `apps/ide-toggler/**`. Each affected area runs its own jobs (`cli` on ubuntu
-  and macos, `cli-deny`, `ide-toggler-macos`, `ide-toggler-linux`). The aggregator job `ci-ok` is
+  and Intel macos, `cli-deny`, `ide-toggler-macos`, `ide-toggler-linux`). The aggregator job `ci-ok` is
   the single required check: it passes when every job that ran passed. Jobs for unchanged areas
   are skipped and count as success.
 

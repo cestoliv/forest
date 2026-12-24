@@ -30,7 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Intel: GitHub often has no free arm64 macOS runner.
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     defaults:
       run:

@@ -39,7 +39,7 @@ Knowledge cache for the `perso:pr` skill. One fact per bullet. Last verified 202
   `packages/cli/**` vs `apps/ide-toggler/**`; only affected areas run.
 - **`ci-ok` is the single required check.** It passes if every job that ran passed; jobs for unchanged
   areas are skipped and count as success.
-- Full check list on a `packages/cli`-only PR: `changes`, `cli (ubuntu-latest)`, `cli (macos-latest)`,
+- Full check list on a `packages/cli`-only PR: `changes`, `cli (ubuntu-latest)`, `cli (macos-15-intel)`,
   `cli-deny`, `ci-ok`, the skipped `ide-toggler-*` jobs, the dist `plan` job from `release.yml`, and
   an external `GitGuardian Security Checks`.
 - **CI compute is ~40 s** on a `packages/cli`-only PR (run `29096574262`, 13:34:45Z → 13:35:25Z,
