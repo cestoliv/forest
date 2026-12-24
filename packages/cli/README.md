@@ -54,16 +54,45 @@ timer on. Press `t` to switch the queue timer, and `T` to switch the prune timer
 
 | Pane | What it shows | Keys |
 | --- | --- | --- |
-| `1` Worktrees | Every worktree of every repo, with `main`, `(current)` and `prunable` tags | `Enter` open, `d` delete, `c` create, `a` agent, `/` filter |
-| `2` Queue | Agent Ready tasks: `ready`, `held: <reason>`, `later: <date>`, or `no rule` | `s` start the selected task, `S` start the next one |
-| `3` Prune | Worktrees the last check found, with their card | `p` prune, `P` prune all, `x` dismiss, `b` prune a branch by name |
-| `4` Log | What the queue and the pruner did | |
+| `1` Worktrees | Every worktree of every repo, with `default`, `main`, `(current)` and `prunable` tags | `Enter` open, `d` delete, `c` create, `a` agent, `/` filter |
+| `2` Queue | Agent Ready tasks: `ready`, `held: <reason>`, `later: <date>`, or `unrouted` | `s` start the selected task, `S` start the next one, `c` show its chain |
+| `3` Prune | Worktrees the last check found, their card, and the prune log | `p` prune, `P` prune all, `x` dismiss, `b` prune a branch by name, `J` `K` scroll the log |
+| `4` Log | What the queue did, and the result of each prune | `j` `k` scroll, `G` follow |
 
-Every pane: `r` refreshes (in Prune, `r` checks now), `Tab` or `1`-`4` switches pane, `?` shows the
-keys, and `q` quits.
+| Key, in every pane | What it does |
+| --- | --- |
+| `1`-`4`, `Tab`, `Shift+Tab` | Move to another pane |
+| `v` | Switch between the tabs and all four panes at once |
+| `h` | Hide or show the worktrees on the default branch |
+| `r` | Refresh (in Prune, check now) |
+| `t`, `T` | Queue timer, prune timer |
+| `?` | Help |
+| `q`, `Esc` | Quit |
 
-The prune check runs every `watch.prune_every` (5 minutes by default), even while a question waits
-on screen. It only lists candidates. Each removal needs your confirmation.
+**Panes.** `v` shows the four panes together. The focused one has a thick border and a `▶`. Panes need
+a terminal of 100x28. In a smaller one the tabs stay, the tab line says so, and the panes come back
+when the terminal grows. `wt` saves the choice as `tui.panes`.
+
+**Default branch.** `h` hides the worktree that is on the default branch of its repo, and the counts
+follow. The default branch is what `origin/HEAD` points at, else `base_branch` when it exists. `wt`
+saves the choice as `tui.hide_default_branch`.
+
+**Mouse.** Click a tab, a pane, a row, a key at the bottom, a timer, or a choice in a dialog. The wheel
+scrolls what is under the pointer. To select text, hold `Shift` while you drag. On macOS, some
+terminals use `Option` (iTerm2) or `Fn` (Terminal) instead.
+
+**Dialogs.** `←` `→` or `Tab` move between the choices, and `Enter` takes the marked one. `y`, `n` and
+`Esc` answer at once. Every question of a prune starts on "no". Long details scroll with `↑` `↓`.
+
+**Prunes.** The prune check runs every `watch.prune_every` (5 minutes by default), even while a question
+waits on screen. It only lists candidates. Each removal needs your confirmation. Up to four prunes run
+at once, and you can start more or use the rest of the screen meanwhile. One failure does not stop the
+others. The prune log shows each step and each line of output with the prune it belongs to, and follows
+the new lines until you scroll up. After the last prune of a repo, `wt` fast-forwards its main worktree.
+
+**Quit.** When prunes or an agent start still run, `q` cancels the open questions, waits for the running
+work, and then quits. `Esc` stays. A second `Ctrl-C` quits at once: git still ends a removal it started,
+and a worktree that was not at that step stays.
 
 `s` and `S` start a task now: they skip the usage gate and the worktree caps, but keep the routing
 rules and the labels.
@@ -185,8 +214,9 @@ Each tick (every `watch.poll_every`) starts at most one task:
 1. It reads the Agent Ready tasks that are not Working or in Error, oldest first.
 2. A task with a due date waits until that date. A date without a time means local midnight.
 3. The usage gate (see the next section) can hold every task.
-4. The first rule that matches the task's project and labels picks the repo. No match labels the
-   task Agent Error with a comment.
+4. The first rule that matches the task's project and labels picks the repo. A task that no rule here
+   matches stays as it is in Todoist, because another computer can own it. The queue shows it as
+   `unrouted`.
 5. A worktree cap can hold the task. The next due task routed elsewhere can still start. A task whose
    branch already has a worktree is never held: it reuses the worktree.
 6. `wt agent` runs. On success the task moves from Agent Ready to Agent Working. On failure it gets
@@ -266,6 +296,10 @@ setup_commands = ["pnpm install"]
 [watch]
 prune_every = "5m"
 poll_every = "10m"
+
+[tui]                            # wt saves these when you press v or h
+panes = false
+hide_default_branch = false
 ```
 
 `setup_commands`, `teardown_commands` and `agent_command` accept `{{branch}}`, `{{project}}` (the

@@ -77,6 +77,16 @@ impl Default for WatchConfig {
     }
 }
 
+/// How the screen looks. The TUI saves both when you switch them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfig {
+    /// Show every tab at once, as panes.
+    pub panes: bool,
+    /// Leave out the worktree of each repo's default branch.
+    pub hide_default_branch: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Labels {
@@ -215,6 +225,7 @@ pub struct Config {
     pub defaults: RepoConfig,
     pub repo: BTreeMap<String, RepoOverride>,
     pub watch: WatchConfig,
+    pub tui: TuiConfig,
     /// Absent: the dispatcher is off.
     pub todoist: Option<TodoistConfig>,
     pub usage: UsageConfig,

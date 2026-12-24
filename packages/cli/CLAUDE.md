@@ -24,7 +24,7 @@ use `#[expect(lint, reason = "...")]`. Tests may `unwrap` (`clippy.toml`).
 
 | Module | Role |
 | --- | --- |
-| `main.rs` | Builds the tokio runtime, runs `lib::run`, prints `error: {err:#}`. `shutdown_timeout(2s)` so a worker blocked on git or a dialog cannot hold the exit. |
+| `main.rs` | Builds the tokio runtime, runs `lib::run`, prints `error: {err:#}`. `shutdown_background` so a worker blocked on git or a dialog cannot hold the exit. |
 | `lib.rs` | Dispatches the commands, prints the daily update notice. |
 | `cli.rs` | clap derive structs only. |
 | `config.rs` | Serde structs (`deny_unknown_fields`), defaults, `effective(repo)` merge, validation, `ConfigDoc` (toml_edit, keeps comments, validates before it saves). |
@@ -43,7 +43,7 @@ use `#[expect(lint, reason = "...")]`. Tests may `unwrap` (`clippy.toml`).
 | `usage.rs` | Claude usage fetch and the gate. |
 | `watch.rs` | Headless watch loop and the log file. |
 | `update.rs` | `wt update` (axoupdater) and the daily notice. |
-| `tui/` | `app.rs` (model, pure `update`), `view.rs` (pure draw), `mod.rs` (loop, effects), `config.rs` (the config form). |
+| `tui/` | `app.rs` (model, pure `update`), `layout.rs` (where everything goes, for the draw and the mouse), `view.rs` (pure draw), `log.rs` (a log pane), `jobs.rs` (`ChannelUi`, the prune jobs), `terminal.rs` (raw mode, mouse, panic hook), `mod.rs` (loop, effects), `config.rs` (the config form). |
 
 Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the result back as an
 `Action`.
@@ -52,19 +52,37 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
 
 - TEA: `update(&mut App, Action, now) -> Vec<Effect>` is pure and unit-tested. `view(&App, frame, now)`
   is pure and snapshot-tested with `TestBackend` + insta.
-- One `tokio::select!` loop over key events, effect results, the poll timer, the prune timer and a
-  1 s redraw. Timers use `MissedTickBehavior::Skip`. `poll_in_flight` and `prune_in_flight` stop a
-  slow pass from doubling.
+- One `tokio::select!` loop over input events, effect results, the poll timer, the prune timer and a
+  1 s redraw. Input comes first, and one frame takes in every waiting result, so a flood of output
+  redraws once. `EventStream` has its own task: polled without waiting, it loses its wake-up. Timers
+  use `MissedTickBehavior::Skip`. `poll_in_flight` and `prune_in_flight` stop a slow pass from
+  doubling.
 - Flows ask questions through `ChannelUi`: a question becomes an `Action::Ask(Dialog)` with a
   `std::sync::mpsc::Sender` for the answer, and the worker thread blocks on the receiver. The loop
   never blocks, so a prune pass runs while a dialog waits. A dropped sender reads as a cancel.
-- `ui.note` (the prune card) is held and attached to the next confirm dialog.
-- One user operation at a time (`busy`). Background loads, polls and scans do not count.
+- `ui.note` (the prune card) and the warnings since the last question are the details of the next
+  one. Each worker holds its own, or two prunes would swap their cards.
+- `layout::screen` is the only place that computes positions. `view` draws from it and `on_mouse`
+  tests against it. A `Chip` is a text that stands for a key: a click presses that key.
+- A dialog pins its question and its choices to the bottom. Only the details above them scroll. The
+  layout wraps the text itself: a height guessed from the text length is short when words wrap.
+- Create, agent and the queue starts run one at a time (`busy`). Prunes are jobs: each has its own
+  worker, 4 hold a slot at once (`Slots`), and a job that waits for an answer gives its slot back.
+- A worktree has one job at a time (`App::prune`), and `prune::delete` claims the path as well.
+- The first question of a job carries its batch: a cancel ends the rest of a "prune all".
+- A confirm takes no answer for its first 250 ms, and waits while the user types a filter. It can
+  appear under a key that is already pressed.
+- Lists keep the selected item, not the selected index (`App::change`): a prune removes rows while
+  the user reads.
+- A quit waits for `App::work`. It drops the open questions, which the workers read as a cancel.
 - `Finish` sends an effect's completion action on drop, so an error or a panic still clears
-  `busy`, `poll_in_flight` or `prune_in_flight`. A stuck flag stops that timer for the session.
+  its marker. A stuck marker stops a timer, or the quit, for the session.
+- The panic hook restores the terminal only for a panic on the UI thread. The app outlives a worker.
 - Prune re-checks each candidate before the delete: a scan can be minutes old.
 - The create and agent wizards are the CLI flows themselves, answered through dialogs.
-- Lines from flows go to the log pane and to the log file, never to stderr: the TUI owns the screen.
+- Lines from a prune go to the prune log with their tag, and its result also to the main log. Lines
+  from other flows go to the main log. All go to the log file, never to stderr: the TUI owns the
+  screen.
 
 ## Prune
 
@@ -82,6 +100,9 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
 - The delete flow stops Orca **before** teardown and removal: a live PTY in the worktree makes
   removal fail. `orca terminal stop` is synchronous, so no wait is needed. `prune --self` stops Orca
   **last** instead, because that terminal can run `wt` itself.
+- Removals in one repo run side by side: git takes no repo lock for them. Fetch, pull and
+  `worktree prune` go through `git::git_write`: one at a time per repo, with a retry when another
+  process holds the lock.
 - The process scan matches the command line, not the cwd: a cwd does not block a delete, and it also
   matches idle shells. The path must start an argument (after a space, `=` or a quote). Both the
   registered and the canonical path match. `wt`'s own pid and its ancestors never match. A process
@@ -111,6 +132,8 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
 
 ## The queue
 
+- A task no rule routes is never written: another computer can own it. Agent Error is for a routed
+  task that failed. A failed project read ends the tick, or name rules would match nothing.
 - Labels are names, not ids. A rule's `project` matches the project id or name.
 - A cap never holds a task whose branch already has a worktree: `wt agent` reuses it.
 - `tick` reads each repo's worktrees once (a memoised reader), and makes no usage call when no task
@@ -131,7 +154,7 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
 - Fixed commit dates make a plain `git cherry-pick` reproduce the exact same commit. Use
   `cherry-pick -x` to build a branch merged by patch.
 - Todoist and the usage endpoint run against `mockito`. `WT_TODOIST_URL` points the client at it.
-- No test reaches a real service.
+- No test reaches a real service. In unit tests, `orca::stop` and the log file do nothing.
 
 ## Release
 

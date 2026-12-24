@@ -85,6 +85,40 @@ fn queue_start_runs_the_next_due_task_and_labels_it_working() {
 }
 
 #[test]
+fn an_unrouted_task_is_listed_and_never_written() {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/tasks?label=Agent%20Ready")
+        .with_body(TASKS)
+        .create();
+    server
+        .mock("GET", "/projects")
+        .with_body(r#"{"results":[{"id":"P1","name":"Another computer"}],"next_cursor":null}"#)
+        .create();
+    let writes = server
+        .mock("POST", mockito::Matcher::Any)
+        .expect(0)
+        .create();
+    let w = World::new();
+    setup(&w);
+    w.wt()
+        .env("WT_TODOIST_URL", server.url())
+        .arg("queue")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Fix login  unrouted"));
+    w.wt()
+        .env("WT_TODOIST_URL", server.url())
+        .args(["queue", "start"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "No Ready task that a rule here routes is due.",
+        ));
+    writes.assert();
+}
+
+#[test]
 fn tasks_filters_the_lists_and_prints_json() {
     let mut server = mockito::Server::new();
     server

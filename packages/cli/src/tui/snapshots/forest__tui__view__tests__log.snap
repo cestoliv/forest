@@ -1,10 +1,10 @@
 ---
 source: src/tui/view.rs
-expression: render(&a)
+expression: render(&mut a)
 ---
 " wt   queue ● next 14:10  prune ● next 14:05                                                        "
-" [1] Worktrees (3) │ [2] Queue (3) │ [3] Prune (1) │ [4] Log                                        "
-"▶ 13:59:00 ✓ Removed app/old                                                                        "
+" 1 Worktrees (3)    2 Queue (4)    3 Prune (2)    4 Log                                             "
+"13:59:00 ✓ Removed app/old                                                                          "
 "                                                                                                    "
 "                                                                                                    "
 "                                                                                                    "
@@ -17,4 +17,4 @@ expression: render(&a)
 "                                                                                                    "
 "                                                                                                    "
 "13:59:00 ✓ Removed app/old                                                                          "
-"↑↓ scroll · ? help · q quit                                                                         "
+"? help  q quit  k up  j down  G follow  v panes  t queue timer  T prune timer                       "

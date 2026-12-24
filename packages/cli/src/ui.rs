@@ -44,12 +44,16 @@ pub trait Ui: Send + Sync {
     /// Runs a setup or teardown command. The CLI attaches the terminal, others capture
     /// the output into report lines. Returns the exit code.
     fn run_shell(&self, command: &str, cwd: &std::path::Path) -> Option<i32> {
-        let out = crate::exec::run_shell_captured(command, cwd);
-        for line in out.stdout.lines().chain(out.stderr.lines()) {
-            self.report(Level::Dim, line);
-        }
-        out.code
+        crate::exec::run_shell_lines(command, cwd, &|l| self.report(Level::Dim, l)).unwrap_or_else(
+            |e| {
+                self.error(&format!("✗ Could not run {command}: {e}"));
+                None
+            },
+        )
     }
+
+    /// What a removal does right now. Only a live view shows it.
+    fn step(&self, _msg: &str) {}
 
     /// A titled block shown above the next prompt, such as the prune card.
     fn note(&self, title: &str, body: &str) {

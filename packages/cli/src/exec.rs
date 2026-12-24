@@ -1,6 +1,6 @@
 //! Run an external command and collect its output, with an optional hard timeout.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -149,10 +149,44 @@ pub fn run_shell_inherit(command: &str, cwd: &Path) -> Option<i32> {
         .and_then(|s| s.code())
 }
 
-/// Run a shell command and capture its output (setup and teardown from the TUI,
-/// where an inherited terminal would draw over the screen).
-pub fn run_shell_captured(command: &str, cwd: &Path) -> Output {
-    run("sh", &["-c", command], Some(cwd), None)
+/// Runs a shell command and hands over each output line as it arrives (setup and teardown
+/// from the TUI, where an inherited terminal would draw over the screen).
+pub fn run_shell_lines(
+    command: &str,
+    cwd: &Path,
+    on_line: &(dyn Fn(&str) + Sync),
+) -> std::io::Result<Option<i32>> {
+    let mut child = Command::new("sh")
+        .args(["-c", command])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |src: Box<dyn Read + Send>| {
+        for line in BufReader::new(src).split(b'\n').map_while(Result::ok) {
+            on_line(&clean_line(&String::from_utf8_lossy(&line)));
+        }
+    };
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    std::thread::scope(|s| {
+        if let Some(o) = out {
+            s.spawn(|| read(Box::new(o)));
+        }
+        if let Some(e) = err {
+            s.spawn(|| read(Box::new(e)));
+        }
+    });
+    Ok(child.wait()?.code())
+}
+
+/// One terminal line as plain text: no escape sequence, the last state of a progress bar.
+pub fn clean_line(raw: &str) -> String {
+    let plain = anstream::adapter::strip_str(raw).to_string();
+    let last = plain.trim_end_matches('\r').rsplit('\r').next();
+    last.unwrap_or_default()
+        .replace('\t', "    ")
+        .replace(char::is_control, "")
 }
 
 #[cfg(test)]
@@ -186,5 +220,32 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(o.code, None);
+    }
+
+    #[test]
+    fn shell_lines_arrive_before_the_command_ends() {
+        let started = Instant::now();
+        let seen = Mutex::new(Vec::new());
+        let code = run_shell_lines(
+            "echo one; sleep 1; echo two >&2; exit 4",
+            Path::new("/"),
+            &|l| {
+                seen.lock()
+                    .unwrap()
+                    .push((l.to_string(), started.elapsed()));
+            },
+        );
+        assert_eq!(code.unwrap(), Some(4));
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen[0].0, "one");
+        assert_eq!(seen[1].0, "two");
+        assert!(seen[1].1 > seen[0].1 + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn output_lines_lose_escapes_and_progress_states() {
+        assert_eq!(clean_line("\u{1b}[32mok\u{1b}[0m\r"), "ok");
+        assert_eq!(clean_line("10%\r50%\r100%"), "100%");
+        assert_eq!(clean_line("a\tb\u{7}"), "a    b");
     }
 }

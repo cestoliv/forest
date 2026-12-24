@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::Parser;
 
@@ -19,7 +18,8 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    // A worker still blocked on git or a dialog answer must not hold the exit.
-    rt.shutdown_timeout(Duration::from_secs(2));
+    // The TUI already waited for the work that matters. A worker that still reads, or that
+    // is blocked on a dialog answer, must not hold the exit.
+    rt.shutdown_background();
     code
 }

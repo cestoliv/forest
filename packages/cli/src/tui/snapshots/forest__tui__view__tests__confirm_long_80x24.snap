@@ -1,0 +1,28 @@
+---
+source: src/tui/view.rs
+expression: s
+---
+"╭ app/login ───────────────────────────────────────────────────────────────────╮"
+"│  detail 22 with several words that wrap in a narrow terminal                 │"
+"│  detail 23 with several words that wrap in a narrow terminal                 │"
+"│  detail 24 with several words that wrap in a narrow terminal                 │"
+"│  detail 25 with several words that wrap in a narrow terminal                 │"
+"│  detail 26 with several words that wrap in a narrow terminal                 │"
+"│  detail 27 with several words that wrap in a narrow terminal                 │"
+"│  detail 28 with several words that wrap in a narrow terminal                 │"
+"│  detail 29 with several words that wrap in a narrow terminal                 │"
+"│  detail 30 with several words that wrap in a narrow terminal                 │"
+"│  detail 31 with several words that wrap in a narrow terminal                 │"
+"│  detail 32 with several words that wrap in a narrow terminal                 │"
+"│  detail 33 with several words that wrap in a narrow terminal                 │"
+"│  detail 34 with several words that wrap in a narrow terminal                 │"
+"│  detail 35 with several words that wrap in a narrow terminal                 │"
+"│  detail 36 with several words that wrap in a narrow terminal                 │"
+"│  detail 37 with several words that wrap in a narrow terminal                 │"
+"│  detail 38 with several words that wrap in a narrow terminal                 │"
+"│  detail 39 with several words that wrap in a narrow terminal                 │"
+"│  detail 40 with several words that wrap in a narrow terminal                 │"
+"│── 22-40 of 40 · ↑↓ scroll ───────────────────────────────────────────────────│"
+"│Force delete app/login? All changes will be lost.                             │"
+"│  y yes    ▶ n no ◀    Esc cancel                                             │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"

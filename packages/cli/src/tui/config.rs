@@ -5,14 +5,16 @@
 use std::path::Path;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Style;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use toml_edit::{DocumentMut, Item, Value};
 
+use super::layout::{Chip, Placed, clip_line, flow};
 use crate::config::{Config, ConfigDoc, TodoistConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,14 @@ pub struct Field {
 }
 
 impl Field {
+    pub fn bool(path: &[&str]) -> Self {
+        Self {
+            path: path.iter().map(|k| (*k).to_string()).collect(),
+            default: "false".into(),
+            is_str: false,
+        }
+    }
+
     pub fn key(&self) -> String {
         self.path.join(".")
     }
@@ -146,6 +156,8 @@ struct Form {
     doc: ConfigDoc,
     fields: Vec<Field>,
     selected: usize,
+    /// The first visible row.
+    offset: usize,
     editing: Option<String>,
     message: Option<(bool, String)>,
 }
@@ -173,25 +185,115 @@ pub fn run(path: &Path) -> Result<bool> {
         doc: ConfigDoc::open(path)?,
         fields: fields(),
         selected: 0,
+        offset: 0,
         editing: None,
         message: None,
     };
-    let mut terminal = ratatui::init();
+    let mut terminal = super::terminal::enter();
     let result = loop {
-        if let Err(e) = terminal.draw(|f| view(&form, f, path)) {
+        let mut area = Rect::default();
+        if let Err(e) = terminal.draw(|f| {
+            area = f.area();
+            view(&form, f, path);
+        }) {
             break Err(e.into());
         }
-        let k = match event::read() {
-            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => k,
-            Ok(_) => continue,
+        let done = match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => on_key(&mut form, k),
+            Ok(Event::Mouse(m)) => on_mouse(&mut form, m, area),
+            Ok(_) => None,
             Err(e) => break Err(e.into()),
         };
-        if let Some(done) = on_key(&mut form, k) {
+        // An area that comes from the frame before a resize is corrected on the next event.
+        form.offset = form.offset.clamp(
+            (form.selected + 1).saturating_sub(usize::from(areas(&form, area).body.height)),
+            form.selected,
+        );
+        if let Some(done) = done {
             break Ok(done);
         }
     };
-    ratatui::restore();
+    super::terminal::leave();
     result
+}
+
+struct Areas {
+    head: Rect,
+    body: Rect,
+    edit: Rect,
+    message: Rect,
+    keys: Vec<Placed>,
+}
+
+fn areas(form: &Form, area: Rect) -> Areas {
+    let key = |k: &'static str, what: &'static str, code| {
+        Chip::key(
+            Line::from(vec![
+                Span::raw(k).bold(),
+                Span::raw(format!(" {what}")).dim(),
+            ]),
+            code,
+        )
+    };
+    let chips = if form.editing.is_some() {
+        vec![
+            key("Enter", "save", KeyCode::Enter),
+            key("Esc", "cancel", KeyCode::Esc),
+            Chip::text(Line::from("lists and numbers are TOML, like [\"a\", \"b\"] or 5").dim()),
+        ]
+    } else {
+        vec![
+            key("q", "quit", KeyCode::Char('q')),
+            key("Enter", "edit or toggle", KeyCode::Enter),
+            key("x", "reset to default", KeyCode::Char('x')),
+            key(
+                "e",
+                "$EDITOR (repo overrides, rules, caps)",
+                KeyCode::Char('e'),
+            ),
+        ]
+    };
+    let [head, body, edit, message, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    Areas {
+        head,
+        body,
+        edit,
+        message,
+        keys: flow(chips, keys),
+    }
+}
+
+/// A click selects a row, or presses a key at the bottom. The wheel moves the selection.
+fn on_mouse(form: &mut Form, m: MouseEvent, area: Rect) -> Option<bool> {
+    let at = Position::new(m.column, m.row);
+    let a = areas(form, area);
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(k) = a
+                .keys
+                .iter()
+                .find(|p| p.rect.contains(at))
+                .and_then(|p| p.chip.key)
+            {
+                return on_key(form, k);
+            }
+            let row = form.offset + usize::from(at.y.saturating_sub(a.body.y));
+            if form.editing.is_none() && a.body.contains(at) && row < form.fields.len() {
+                form.selected = row;
+            }
+            None
+        }
+        MouseEventKind::ScrollDown if form.editing.is_none() => on_key(form, KeyCode::Down.into()),
+        MouseEventKind::ScrollUp if form.editing.is_none() => on_key(form, KeyCode::Up.into()),
+        _ => None,
+    }
 }
 
 /// `Some(open_editor)` ends the form.
@@ -243,56 +345,47 @@ fn on_key(form: &mut Form, k: KeyEvent) -> Option<bool> {
 }
 
 fn view(form: &Form, f: &mut Frame, path: &Path) {
-    let [head, body, edit, msg, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
+    let a = areas(form, f.area());
+    let full = usize::from(a.body.width);
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" wt config ", Style::new().bold().reversed()),
-            Span::styled(
-                format!("  {}", crate::config::tildify(path)),
-                Style::new().dim(),
-            ),
-        ])),
-        head,
+        clip_line(
+            Line::from(vec![
+                Span::raw(" wt config ").bold().reversed(),
+                Span::raw(format!("  {}", crate::config::tildify(path))).dim(),
+            ]),
+            full,
+        ),
+        a.head,
     );
     let width = form.fields.iter().map(|x| x.key().len()).max().unwrap_or(0);
-    let items: Vec<ListItem> = form
-        .fields
-        .iter()
-        .map(|x| {
-            let value = match current(form.doc.doc(), x) {
-                Some(v) => Span::raw(v),
-                None => Span::styled(format!("{}  (default)", x.default), Style::new().dim()),
-            };
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{:<width$}  ", x.key())),
-                value,
-            ]))
-        })
-        .collect();
-    let mut state = ListState::default().with_selected(Some(form.selected));
-    f.render_stateful_widget(
-        List::new(items)
-            .highlight_style(Style::new().reversed())
-            .highlight_symbol("▶ "),
-        body,
-        &mut state,
-    );
+    let rows = form.fields.iter().enumerate().skip(form.offset);
+    for ((i, x), y) in rows.zip(a.body.y..a.body.bottom()) {
+        let value = match current(form.doc.doc(), x) {
+            Some(v) => Span::raw(v),
+            None => Span::raw(format!("{}  (default)", x.default)).dim(),
+        };
+        let mark = if i == form.selected { "▶ " } else { "  " };
+        let mut line = Line::from(vec![
+            Span::raw(format!("{mark}{:<width$}  ", x.key())),
+            value,
+        ]);
+        if i == form.selected {
+            line = line.reversed();
+        }
+        f.render_widget(
+            clip_line(line, full),
+            Rect::new(a.body.x, y, a.body.width, 1),
+        );
+    }
     if let Some(text) = &form.editing {
         let key = form.fields[form.selected].key();
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(format!("{key} = "), Style::new().cyan()),
+            Line::from(vec![
+                Span::raw(format!("{key} = ")).cyan(),
                 Span::raw(text.clone()),
-                Span::styled("█", Style::new().cyan()),
-            ])),
-            edit,
+                Span::raw("█").cyan(),
+            ]),
+            a.edit,
         );
     }
     if let Some((ok, m)) = &form.message {
@@ -301,14 +394,11 @@ fn view(form: &Form, f: &mut Frame, path: &Path) {
         } else {
             Style::new().red()
         };
-        f.render_widget(Paragraph::new(Line::styled(m.clone(), style)), msg);
+        f.render_widget(clip_line(Line::styled(m.clone(), style), full), a.message);
     }
-    let hint = if form.editing.is_some() {
-        "Enter save · Esc cancel · lists and numbers are TOML, like [\"a\", \"b\"] or 5"
-    } else {
-        "Enter edit (toggles a bool) · x reset to default · e open in $EDITOR (repo overrides, rules, caps) · q quit"
-    };
-    f.render_widget(Paragraph::new(Line::styled(hint, Style::new().dim())), keys);
+    for p in &a.keys {
+        f.render_widget(&p.chip.line, p.rect);
+    }
 }
 
 #[cfg(test)]
@@ -372,6 +462,7 @@ mod tests {
                 .iter()
                 .position(|f| f.key() == "usage.session_max_percent")
                 .unwrap(),
+            offset: 0,
             editing: None,
             message: None,
         };

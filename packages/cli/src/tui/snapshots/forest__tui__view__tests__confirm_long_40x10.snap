@@ -1,0 +1,14 @@
+---
+source: src/tui/view.rs
+expression: "render_at(&mut a, 40, 10)"
+---
+"╭ app/login ───────────────────────────╮"
+"│wrap in a narrow terminal             │"
+"│  detail 12 with several words that   │"
+"│wrap in a narrow terminal             │"
+"│  detail 13 with several words that   │"
+"│── 22-25 of 80 · ↑↓ scroll ───────────│"
+"│Force delete app/login? All changes   │"
+"│will be lost.                         │"
+"│  y yes    ▶ n no ◀    Esc cancel     │"
+"╰──────────────────────────────────────╯"

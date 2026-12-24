@@ -1,5 +1,6 @@
 //! Todoist REST v1, the task fields wt reads, and finishing a task after its prune.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -422,6 +423,8 @@ pub fn finish_pruned(
     merged: Option<&PullRequest>,
     ui: &dyn Ui,
 ) {
+    // Two sibling tasks that finish at once must not both close their epic.
+    static ONE: Mutex<()> = Mutex::new(());
     let (Some(id), Some(pr)) = (task_id_in_branch(branch), merged) else {
         return;
     };
@@ -429,6 +432,7 @@ pub fn finish_pruned(
         ui.dim("Todoist: not configured, task left as is.");
         return;
     };
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let result = Client::from_config(t).and_then(|api| finish(&api, &t.labels, id, pr, ui));
     if let Err(e) = result {
         ui.warn(&format!(
@@ -441,7 +445,6 @@ pub fn finish_pruned(
 #[cfg(test)]
 pub mod fake {
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
 
     use super::*;
 

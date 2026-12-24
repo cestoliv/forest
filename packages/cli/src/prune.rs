@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -173,10 +173,39 @@ pub struct DeleteOptions<'a> {
     pub keep_orca: bool,
 }
 
+/// The worktrees this process removes right now.
+static ACTIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Marks a worktree as being removed until it drops.
+struct Claim(PathBuf);
+
+impl Claim {
+    fn take(path: &Path) -> Option<Self> {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf())
+            .then(|| Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 /// Stops Orca, runs the teardown, offers to kill processes that run from the
 /// worktree, then removes it. A force retry handles what git refuses.
 pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) -> Outcome {
     let name = wt.display_name();
+    let Some(_claim) = Claim::take(&wt.path) else {
+        ui.warn(&format!("{name} is already being removed."));
+        return Outcome::Declined;
+    };
     let cancelled = std::cell::Cell::new(false);
     let ask = |msg: &str, default: bool| -> bool {
         if opts.yes {
@@ -204,6 +233,7 @@ pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) 
     }
 
     if !opts.keep_orca {
+        ui.step("Stopping its Orca terminal");
         orca::stop(&wt.path);
     }
 
@@ -213,6 +243,7 @@ pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) 
         let vars = template::worktree_vars(wt.branch_name(), &wt.repo_root, &wt.path, None);
         for raw in &cfg.teardown_commands {
             let cmd = template::expand(raw, &vars);
+            ui.step(&format!("$ {cmd}"));
             let code = ui.run_shell(&cmd, &wt.path);
             if code != Some(0) {
                 let code = code.map_or_else(|| "none".into(), |c| c.to_string());
@@ -227,31 +258,11 @@ pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) 
         }
     }
 
-    let found = procs::find(&wt.path);
-    if !found.is_empty() {
-        let list: Vec<String> = found
-            .iter()
-            .map(|p| format!("  {} {}", p.pid, p.command))
-            .collect();
-        ui.warn(&format!(
-            "Processes running from this worktree:\n{}",
-            list.join("\n")
-        ));
-        if ask(
-            &format!("Kill {} process(es) before removal?", found.len()),
-            true,
-        ) {
-            let pids: Vec<u32> = found.iter().map(|p| p.pid).collect();
-            let alive = procs::kill(&pids, Duration::from_secs(2));
-            if !alive.is_empty() {
-                let alive: Vec<String> = alive.iter().map(u32::to_string).collect();
-                ui.warn(&format!("Could not kill: {}", alive.join(", ")));
-            }
-        } else if cancelled.get() {
-            return Outcome::Cancelled;
-        }
+    if !offer_kill(wt, &ask, ui) && cancelled.get() {
+        return Outcome::Cancelled;
     }
 
+    ui.step("Removing the worktree");
     let Err(err) = git::remove_worktree(&wt.repo_root, &wt.path, false) else {
         ui.ok(&format!("✓ Removed {name}"));
         return Outcome::Removed;
@@ -267,6 +278,7 @@ pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) 
     if !ask(&question, false) {
         return not_removed(cancelled.get());
     }
+    ui.step("Forcing the removal");
     match git::remove_worktree(&wt.repo_root, &wt.path, true) {
         Ok(()) => {
             ui.ok(&format!("✓ Force-removed {name}"));
@@ -277,6 +289,36 @@ pub fn delete(wt: &Worktree, config: &Config, opts: DeleteOptions, ui: &dyn Ui) 
             Outcome::Declined
         }
     }
+}
+
+/// Offers to kill the processes that run from the worktree. False when the user refuses.
+fn offer_kill(wt: &Worktree, ask: &dyn Fn(&str, bool) -> bool, ui: &dyn Ui) -> bool {
+    ui.step("Looking for processes that run from it");
+    let found = procs::find(&wt.path);
+    if found.is_empty() {
+        return true;
+    }
+    let list: Vec<String> = found
+        .iter()
+        .map(|p| format!("  {} {}", p.pid, p.command))
+        .collect();
+    ui.warn(&format!(
+        "Processes running from this worktree:\n{}",
+        list.join("\n")
+    ));
+    if !ask(
+        &format!("Kill {} process(es) before removal?", found.len()),
+        true,
+    ) {
+        return false;
+    }
+    let pids: Vec<u32> = found.iter().map(|p| p.pid).collect();
+    let alive = procs::kill(&pids, Duration::from_secs(2));
+    if !alive.is_empty() {
+        let alive: Vec<String> = alive.iter().map(u32::to_string).collect();
+        ui.warn(&format!("Could not kill: {}", alive.join(", ")));
+    }
+    true
 }
 
 fn not_removed(cancelled: bool) -> Outcome {
@@ -510,12 +552,7 @@ pub fn wipe(
         };
         match delete(wt, config, d, ui) {
             Outcome::Removed => {
-                todoist::finish_pruned(
-                    config.todoist.as_ref(),
-                    wt.branch_name(),
-                    m.merged_pr(),
-                    ui,
-                );
+                finish(wt, Some(&m), config, ui);
                 out.removed.push(wt.clone());
             }
             Outcome::Declined => {}
@@ -585,16 +622,14 @@ pub struct BranchOptions<'a> {
     pub pull: bool,
 }
 
-/// Removes the worktree checked out on `branch`, merged or not. An unflagged one gets
-/// the reasons and a confirmation that defaults to No.
-pub fn prune_branch(
+/// The linked worktree checked out on `branch`. `None` when the repo picker is cancelled.
+pub fn find_branch(
     branch: &str,
-    opts: &BranchOptions,
+    repo: Option<&Path>,
     config: &Config,
-    run: &forge::Runner,
     ui: &dyn Ui,
-) -> Result<Outcome> {
-    let items = match opts.repo {
+) -> Result<Option<Worktree>> {
+    let items = match repo {
         Some(r) => {
             let root = git::repo_root(r)
                 .map_err(|_| anyhow::anyhow!("{} is not a git repository", r.display()))?;
@@ -602,62 +637,123 @@ pub fn prune_branch(
         }
         None => crate::repo::all_worktrees(config),
     };
-    let matches: Vec<&Worktree> = items
-        .iter()
+    let mut matches: Vec<Worktree> = items
+        .into_iter()
         .filter(|w| w.branch.as_deref() == Some(branch))
         .collect();
-    let target = match matches.as_slice() {
-        [] => bail!("No worktree is checked out on {branch}."),
-        [one] => *one,
-        many => {
+    let i = match matches.len() {
+        0 => bail!("No worktree is checked out on {branch}."),
+        1 => 0,
+        _ => {
             if !ui.interactive() {
                 bail!("Several repos have a worktree on {branch}. Pass --repo <path> to pick one.");
             }
-            let names: Vec<String> = many.iter().map(|w| tildify(&w.repo_root)).collect();
+            let names: Vec<String> = matches.iter().map(|w| tildify(&w.repo_root)).collect();
             let Some(i) = ui.select(&format!("Which repo's {branch}?"), &names, 0) else {
-                return Ok(Outcome::Cancelled);
+                return Ok(None);
             };
-            many[i]
+            i
         }
     };
+    let target = matches.swap_remove(i);
     if target.is_main {
         bail!(
             "{branch} is checked out in the main worktree of {}. wt never removes it.",
             git::basename(&target.repo_root)
         );
     }
+    Ok(Some(target))
+}
+
+/// Removes the worktree checked out on `branch`, merged or not.
+pub fn prune_branch(
+    branch: &str,
+    opts: &BranchOptions,
+    config: &Config,
+    run: &forge::Runner,
+    ui: &dyn Ui,
+) -> Result<Outcome> {
+    let Some(target) = find_branch(branch, opts.repo, config, ui)? else {
+        return Ok(Outcome::Cancelled);
+    };
+    let outcome = prune_named(&target, opts.yes, config, run, ui);
+    if outcome == Outcome::Removed && opts.pull {
+        pull_main_worktrees(
+            &git::list_worktrees(&target.repo_root)?,
+            &BTreeSet::from([target.repo_root.clone()]),
+            config,
+            ui,
+        );
+    }
+    Ok(outcome)
+}
+
+/// Fetches, checks and removes one worktree the user named, then finishes its task. An
+/// unflagged one gets the reasons and a confirmation that defaults to No.
+pub fn prune_named(
+    target: &Worktree,
+    yes: bool,
+    config: &Config,
+    run: &forge::Runner,
+    ui: &dyn Ui,
+) -> Outcome {
+    ui.step("Checking the merge signals");
     fetch_repos(&[target], config, ui);
     let m = check(target, config, run);
     if m.is_none() {
         ui.warn(&format!(
-            "⚠ {branch} is not merged or closed: {}.",
+            "⚠ {} is not merged or closed: {}.",
+            target.branch_name(),
             explain_not_flagged(target, config).join(", ")
         ));
     }
     let d = DeleteOptions {
-        yes: opts.yes,
+        yes,
         default_no: m.is_none(),
         card: m.as_ref(),
         keep_orca: false,
     };
     let outcome = delete(target, config, d, ui);
     if outcome == Outcome::Removed {
-        todoist::finish_pruned(
-            config.todoist.as_ref(),
-            branch,
-            m.as_ref().and_then(Match::merged_pr),
-            ui,
-        );
-        if opts.pull {
-            pull_main_worktrees(
-                &items,
-                &BTreeSet::from([target.repo_root.clone()]),
-                config,
-                ui,
-            );
-        }
+        finish(target, m.as_ref(), config, ui);
     }
-    Ok(outcome)
+    outcome
+}
+
+/// Removes a worktree an earlier scan flagged. That scan can be minutes old: a reopened PR
+/// or new work must not get the old card, so the signals are read again.
+pub fn prune_flagged(
+    target: &Worktree,
+    config: &Config,
+    run: &forge::Runner,
+    ui: &dyn Ui,
+) -> Outcome {
+    ui.step("Checking the merge signals");
+    let Some(m) = check(target, config, run) else {
+        ui.warn(&format!(
+            "{} is no longer flagged, skipped.",
+            target.display_name()
+        ));
+        return Outcome::Declined;
+    };
+    let d = DeleteOptions {
+        card: Some(&m),
+        ..DeleteOptions::default()
+    };
+    let outcome = delete(target, config, d, ui);
+    if outcome == Outcome::Removed {
+        finish(target, Some(&m), config, ui);
+    }
+    outcome
+}
+
+fn finish(wt: &Worktree, m: Option<&Match>, config: &Config, ui: &dyn Ui) {
+    todoist::finish_pruned(
+        config.todoist.as_ref(),
+        wt.branch_name(),
+        m.and_then(Match::merged_pr),
+        ui,
+    );
 }
 
 /// Removes the worktree that holds `cwd`. Orca goes last: wt usually runs in the
