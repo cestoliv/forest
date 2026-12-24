@@ -5,9 +5,9 @@ use std::io::Write;
 use crossterm::event::DisableMouseCapture;
 use crossterm::execute;
 
-/// Clicks and the wheel, as SGR reports. crossterm's own capture also reports every move of
-/// the pointer, which wakes the app for nothing.
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+/// Clicks, drags and the wheel, as SGR reports. crossterm's own capture also reports every
+/// move of the pointer, which wakes the app for nothing.
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
 
 pub fn enter() -> ratatui::DefaultTerminal {
     let terminal = ratatui::init();

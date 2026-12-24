@@ -3,7 +3,7 @@
 use jiff::ZonedDateTime as Zoned;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
@@ -48,6 +48,9 @@ pub fn view(app: &App, f: &mut Frame, now: &Zoned) {
     for b in &s.panes {
         pane(app, b, f, now);
     }
+    if let Some(b) = &s.active {
+        highlight(b.rect, f);
+    }
     if let Some(l) = app.log.lines.last() {
         let line = Line::from(vec![
             Span::raw(format!("{} ", l.at)).dim(),
@@ -59,6 +62,22 @@ pub fn view(app: &App, f: &mut Frame, now: &Zoned) {
     if let (Some(d), Some(b)) = (app.dialog(), &s.dialog) {
         dialog(d, b, f);
     }
+}
+
+/// Shows the border that moves, with thick lines for a terminal without colors.
+fn highlight(area: Rect, f: &mut Frame) {
+    let area = area.intersection(f.area());
+    let buf = f.buffer_mut();
+    for at in area.positions() {
+        let cell = &mut buf[at];
+        match cell.symbol() {
+            "─" => cell.set_symbol("━"),
+            "│" => cell.set_symbol("┃"),
+            _ => cell,
+        };
+    }
+    let style = Style::new().yellow().bold().remove_modifier(Modifier::DIM);
+    buf.set_style(area, style);
 }
 
 fn pane(app: &App, b: &PaneBox, f: &mut Frame, now: &Zoned) {
@@ -333,12 +352,15 @@ pub const HELP: &str = "Every view
   ↑ ↓ or j k            move in the list, or scroll the log
   PgUp PgDn, g G        one page, first or last
   v                     tabs, or every pane at once (needs 100x28)
+  w                     resize: arrows move a border, Tab takes the next one,
+                        = resets every size, Enter ends
   h                     hide or show the default branch worktrees
   r                     refresh, or check for prunes now
   t / T                 queue timer / prune timer on or off
   q or Esc              quit, after the running work ends
   Ctrl-C twice          quit now. Git still ends a removal it started.
-wt remembers v and h, in the [tui] table of the config.
+wt remembers v and h, in the [tui] table of the config, and the sizes, in
+panes.toml next to its log file.
 
 Worktrees
   Enter open   d delete   c create   a agent   / filter
@@ -359,6 +381,8 @@ Dialogs
 Mouse
   Click a tab, a pane, a row, a key at the bottom, a timer or a choice.
   The wheel scrolls what is under the pointer.
+  Drag a border to resize the panes, the prune log or the prune details.
+  The details need 72 columns in the Prune pane and 10 rows in its list.
   To select text, hold Shift while you drag. On macOS, some terminals use
   Option (iTerm2) or Fn (Terminal) instead.";
 
@@ -436,6 +460,7 @@ mod tests {
     use super::super::app::testing::{candidate, load, wt};
     use super::super::app::{Action, QueueRow, update};
     use super::super::log::{LogLine, Tag};
+    use super::super::sizes::Split;
     use super::*;
     use crate::todoist::{Due, Task};
 
@@ -556,6 +581,24 @@ mod tests {
     }
 
     #[test]
+    fn resized_panes() {
+        let mut a = sample();
+        a.panes = true;
+        a.pane = Pane::Prune;
+        a.sizes.set(Split::Columns, 45, 140);
+        a.sizes.set(Split::Left, 25, 36);
+        a.sizes.set(Split::Details, 30, 90);
+        a.resizing = Some(Split::Columns);
+        insta::assert_snapshot!("panes_resized_140x40", render_at(&mut a, 140, 40));
+        a.resizing = Some(Split::PruneLog);
+        insta::assert_snapshot!("panes_resized_100x28", render_at(&mut a, 100, 28));
+        a.resizing = None;
+        a.panes = false;
+        a.sizes.set(Split::PruneLog, 12, 20);
+        insta::assert_snapshot!("prune_resized_80x24", render_at(&mut a, 80, 24));
+    }
+
+    #[test]
     fn no_size_panics() {
         let mut a = sample();
         let (reply, _rx) = mpsc::channel();
@@ -563,8 +606,15 @@ mod tests {
             a.dialogs.extend(dialog);
             for panes in [false, true] {
                 a.panes = panes;
-                for p in PANES {
+                for (p, split) in PANES.into_iter().zip([
+                    Split::Columns,
+                    Split::Left,
+                    Split::PruneLog,
+                    Split::Right,
+                ]) {
                     a.pane = p;
+                    a.resizing = Some(split);
+                    a.sizes.set(split, 90, 100);
                     for (w, h) in [
                         (1, 1),
                         (2, 40),
