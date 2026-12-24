@@ -17,4 +17,4 @@ expression: render(&mut a)
 "          ╰──────────────────────────────────────────────────────────────────────────────╯          "
 "13:59:00 ✓ Removed app/old                                                                          "
 "? help  q quit  p prune  P prune all  x dismiss  b prune a branch  K log up  J log down  r refresh  "
-"v panes  t queue timer  T prune timer                                                               "
+"v panes  w resize  t queue timer  T prune timer                                                     "

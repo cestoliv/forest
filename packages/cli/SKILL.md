@@ -133,6 +133,7 @@ poll_every = "10m"
 [tui]                       # the look of the screen, also set by its v and h keys
 panes = false               # every tab at once, as panes
 hide_default_branch = false # leave out the worktrees on the default branch
+                            # pane sizes are not config: ~/.local/state/wt/panes.toml
 
 [todoist]                   # optional: turns the queue on
 token_command = "security find-generic-password -s todoist -w"

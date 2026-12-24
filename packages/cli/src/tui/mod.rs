@@ -7,6 +7,7 @@ pub mod config;
 mod jobs;
 pub mod layout;
 pub mod log;
+pub mod sizes;
 mod terminal;
 pub mod view;
 
@@ -26,6 +27,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use self::app::{Action, App, Candidate, Effect, QueueRow, RepoRows, update};
 use self::jobs::{ChannelUi, Slots};
+use self::sizes::Sizes;
 use crate::config::{Config, ConfigDoc, TuiConfig, config_path, expand_home};
 use crate::dispatch::{self, Ctx, Lock};
 use crate::launcher::{self, Focus, Target};
@@ -53,6 +55,7 @@ pub async fn run(watch_mode: bool, update_notice: Option<String>) -> Result<()> 
     );
     app.panes = config.tui.panes;
     app.hide_default = config.tui.hide_default_branch;
+    app.restore_sizes(Sizes::load(&sizes::path()?));
     app.update_notice = update_notice;
     let (tx, mut rx) = unbounded_channel();
 
@@ -273,6 +276,7 @@ fn completion(effect: &Effect) -> Option<Action> {
         Effect::Prune(j) => Action::JobDone(j.id, Outcome::Declined),
         Effect::Pull(..) => Action::PullDone,
         Effect::SaveView(v) => Action::ViewSaved(*v),
+        Effect::SaveSizes(s) => Action::SizesSaved(*s),
         Effect::AskBranch => return None,
         Effect::Create | Effect::Agent | Effect::StartTask(_) | Effect::Chain(_) => Action::Done,
     })
@@ -330,6 +334,7 @@ fn user_op(
             }
         }
         Effect::SaveView(v) => save_view(v, config.tui)?,
+        Effect::SaveSizes(s) => s.save(&sizes::path()?)?,
         Effect::LoadWorktrees
         | Effect::LoadQueue
         | Effect::Poll

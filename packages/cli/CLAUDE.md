@@ -43,7 +43,7 @@ use `#[expect(lint, reason = "...")]`. Tests may `unwrap` (`clippy.toml`).
 | `usage.rs` | Claude usage fetch and the gate. |
 | `watch.rs` | Headless watch loop and the log file. |
 | `update.rs` | `wt update` (axoupdater) and the daily notice. |
-| `tui/` | `app.rs` (model, pure `update`), `layout.rs` (where everything goes, for the draw and the mouse), `view.rs` (pure draw), `log.rs` (a log pane), `jobs.rs` (`ChannelUi`, the prune jobs), `terminal.rs` (raw mode, mouse, panic hook), `mod.rs` (loop, effects), `config.rs` (the config form). |
+| `tui/` | `app.rs` (model, pure `update`), `layout.rs` (where everything goes, for the draw and the mouse), `view.rs` (pure draw), `log.rs` (a log pane), `sizes.rs` (the pane sizes and their state file), `jobs.rs` (`ChannelUi`, the prune jobs), `terminal.rs` (raw mode, mouse, panic hook), `mod.rs` (loop, effects), `config.rs` (the config form). |
 
 Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the result back as an
 `Action`.
@@ -64,6 +64,10 @@ Library code is synchronous. The TUI runs it in `spawn_blocking` and gets the re
   one. Each worker holds its own, or two prunes would swap their cards.
 - `layout::screen` is the only place that computes positions. `view` draws from it and `on_mouse`
   tests against it. A `Chip` is a text that stands for a key: a click presses that key.
+- `layout::cut` is the only place that splits panes. It applies the limits at each draw and leaves the
+  stored share alone, so a size comes back when the terminal grows again. The sizes are in
+  `panes.toml` in the state directory, not in the config: one invalid config value fails the whole load.
+- A drag and the resize keys (`w`) save once, when they end. `App::save_sizes` runs one save at a time.
 - A dialog pins its question and its choices to the bottom. Only the details above them scroll. The
   layout wraps the text itself: a height guessed from the text length is short when words wrap.
 - Create, agent and the queue starts run one at a time (`busy`). Prunes are jobs: each has its own

@@ -11,8 +11,9 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::layout::{Position, Rect};
 
-use super::layout::{PANES_MIN, Screen, fits_panes, screen};
+use super::layout::{Border, PANES_MIN, Screen, fits_panes, screen};
 use super::log::{Log, LogLine, Tag};
+use super::sizes::{Sizes, Split};
 use crate::config::TuiConfig;
 use crate::git::{Worktree, basename};
 use crate::prune::{Match, Outcome};
@@ -166,6 +167,7 @@ pub enum Action {
     Ask(Dialog),
     OpenDone,
     ViewSaved(TuiConfig),
+    SizesSaved(Sizes),
     /// A user operation ended.
     Done,
 }
@@ -187,6 +189,16 @@ pub enum Effect {
     /// Fast-forwards the main worktree of a repo.
     Pull(Tag, PathBuf),
     SaveView(TuiConfig),
+    SaveSizes(Sizes),
+}
+
+/// The left button is down on a border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drag {
+    pub split: Split,
+    /// From the start of the second side to the pointer.
+    grab: i32,
+    moved: bool,
 }
 
 /// A background read. A request that comes during one runs again after it, so the last
@@ -221,6 +233,13 @@ pub struct App {
     pub pane: Pane,
     pub panes: bool,
     pub hide_default: bool,
+    pub sizes: Sizes,
+    /// The last sizes sent to the state file. A failed save counts, or it would loop.
+    saved_sizes: Sizes,
+    saving_sizes: bool,
+    pub drag: Option<Drag>,
+    /// The border that the arrow keys move, while the resize keys are on.
+    pub resizing: Option<Split>,
     /// The terminal, for the mouse and the scroll bounds.
     pub area: Rect,
     selected: [usize; 4],
@@ -286,6 +305,11 @@ impl App {
             pane: Pane::Worktrees,
             panes: false,
             hide_default: false,
+            sizes: Sizes::default(),
+            saved_sizes: Sizes::default(),
+            saving_sizes: false,
+            drag: None,
+            resizing: None,
             area: Rect::new(0, 0, 80, 24),
             selected: [0; 4],
             offset: [0; 4],
@@ -330,6 +354,12 @@ impl App {
             update_notice: None,
             quit: false,
         }
+    }
+
+    /// Starts with the sizes of the last run.
+    pub fn restore_sizes(&mut self, sizes: Sizes) {
+        self.sizes = sizes;
+        self.saved_sizes = sizes;
     }
 
     /// The first loads.
@@ -498,6 +528,7 @@ impl App {
             + usize::from(self.busy.is_some())
             + usize::from(self.poll_in_flight)
             + usize::from(self.saving)
+            + usize::from(self.saving_sizes)
     }
 
     fn start(&mut self, label: &str, effect: Effect, now: &Zoned) -> Vec<Effect> {
@@ -592,6 +623,42 @@ impl App {
         vec![Effect::SaveView(self.view_config())]
     }
 
+    /// Saves the sizes once the user let go of the border.
+    fn save_sizes(&mut self) -> Vec<Effect> {
+        if self.drag.is_some() || self.saving_sizes || self.sizes == self.saved_sizes {
+            return Vec::new();
+        }
+        self.saving_sizes = true;
+        vec![Effect::SaveSizes(self.sizes)]
+    }
+
+    fn end_resize(&mut self) -> Vec<Effect> {
+        self.drag = None;
+        self.resizing = None;
+        self.save_sizes()
+    }
+
+    /// Moves a border, within its limits, so that its first side takes `cells`.
+    fn move_border(&mut self, b: &Border, cells: i32) {
+        let cells = cells.clamp(i32::from(b.range.0), i32::from(b.range.1));
+        let cells = u16::try_from(cells).unwrap_or(b.at);
+        if cells != b.at {
+            self.sizes.set(b.split, cells, b.total);
+            self.refit();
+        }
+    }
+
+    /// After a change of size: keeps each selected row in view, and the resize keys on a
+    /// border that is still on screen.
+    fn refit(&mut self) {
+        for p in PANES {
+            self.select(p, self.selected(p));
+        }
+        if self.resizing.is_some() {
+            self.resizing = self.screen().active.map(|b| b.split);
+        }
+    }
+
     fn view_config(&self) -> TuiConfig {
         TuiConfig {
             panes: self.panes,
@@ -601,10 +668,11 @@ impl App {
 
     /// Quits now, or once the running work ends. An open question reads as a cancel, so
     /// nothing the user did not confirm is removed.
-    fn ask_quit(&mut self, now: &Zoned) {
+    fn ask_quit(&mut self, now: &Zoned) -> Vec<Effect> {
+        let out = self.end_resize();
         if self.work() == 0 {
             self.quit = true;
-            return;
+            return out;
         }
         self.quitting = true;
         self.dialogs.clear();
@@ -613,6 +681,7 @@ impl App {
             Level::Warn,
             "wt quits when the running work ends. Esc stays, Ctrl-C quits now.",
         );
+        out
     }
 }
 
@@ -633,9 +702,11 @@ fn after(now: &Zoned, d: Duration) -> Option<Zoned> {
 }
 
 pub fn update(app: &mut App, action: Action, now: &Zoned) -> Vec<Effect> {
-    let out = apply(app, action, now);
+    let mut out = apply(app, action, now);
     if app.quitting && app.work() == 0 {
-        app.quit = true;
+        // A resize that is still open is saved first, and its end comes back here.
+        out.extend(app.end_resize());
+        app.quit = app.work() == 0;
     }
     out
 }
@@ -646,9 +717,8 @@ fn apply(app: &mut App, action: Action, now: &Zoned) -> Vec<Effect> {
         Action::Mouse(m) => return on_mouse(app, m, now),
         Action::Resize(w, h) => {
             app.area = Rect::new(0, 0, w, h);
-            for p in PANES {
-                app.select(p, app.selected(p));
-            }
+            app.refit();
+            return app.save_sizes();
         }
         Action::PollTimer => {
             app.next_poll = after(now, app.poll_every);
@@ -713,6 +783,11 @@ fn apply(app: &mut App, action: Action, now: &Zoned) -> Vec<Effect> {
             if saved != app.view_config() {
                 return app.save_view();
             }
+        }
+        Action::SizesSaved(saved) => {
+            app.saving_sizes = false;
+            app.saved_sizes = saved;
+            return app.save_sizes();
         }
         Action::Done => {
             app.busy = None;
@@ -799,6 +874,24 @@ fn prune_found(app: &mut App, c: Candidate) {
 
 fn on_mouse(app: &mut App, m: MouseEvent, now: &Zoned) -> Vec<Effect> {
     let at = Position::new(m.column, m.row);
+    if let Some(d) = app.drag {
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                drag_to(app, d, at);
+                return Vec::new();
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A press that never moved is a click on the frame of a pane.
+                let s = app.screen();
+                if let Some(b) = s.panes.iter().find(|b| !d.moved && b.outer.contains(at)) {
+                    app.pane = b.pane;
+                }
+                app.drag = None;
+                return app.save_sizes();
+            }
+            _ => {}
+        }
+    }
     let wheel = match m.kind {
         MouseEventKind::ScrollDown => WHEEL,
         MouseEventKind::ScrollUp => -WHEEL,
@@ -842,8 +935,19 @@ fn on_mouse(app: &mut App, m: MouseEvent, now: &Zoned) -> Vec<Effect> {
         app.filtering = false;
         app.dialog_since = Some(now.clone());
     }
+    if let Some(b) = s.borders.iter().find(|b| b.rect.contains(at)) {
+        app.drag = Some(Drag {
+            split: b.split,
+            grab: pointer(b, at) - i32::from(b.at),
+            moved: false,
+        });
+        app.resizing = app.resizing.map(|_| b.split);
+        return Vec::new();
+    }
+    let mut out = app.end_resize();
     if let Some(k) = key(&s.tabs).or_else(|| key(&s.header)) {
-        return on_key(app, k, now);
+        out.extend(on_key(app, k, now));
+        return out;
     }
     if let Some(b) = hit {
         app.pane = b.pane;
@@ -854,7 +958,18 @@ fn on_mouse(app: &mut App, m: MouseEvent, now: &Zoned) -> Vec<Effect> {
             }
         }
     }
-    Vec::new()
+    out
+}
+
+/// How far the pointer is from the start of the first side.
+fn pointer(b: &Border, at: Position) -> i32 {
+    i32::from(if b.vertical { at.x } else { at.y }) - i32::from(b.start)
+}
+
+fn drag_to(app: &mut App, d: Drag, at: Position) {
+    let Some(b) = app.screen().active else { return };
+    app.drag = Some(Drag { moved: true, ..d });
+    app.move_border(&b, pointer(&b, at) - d.grab);
 }
 
 fn log_of(app: &mut App, p: Pane) -> &mut Log {
@@ -869,10 +984,9 @@ fn on_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
         if app.quitting {
             app.quit = true;
-        } else {
-            app.ask_quit(now);
+            return Vec::new();
         }
-        return Vec::new();
+        return app.ask_quit(now);
     }
     if app.dialog().is_some() {
         on_dialog_key(app, k, now);
@@ -897,6 +1011,9 @@ fn on_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
         app.select(Pane::Worktrees, 0);
         return Vec::new();
     }
+    if app.resizing.is_some() {
+        return resize_key(app, k.code);
+    }
     if move_key(app, k.code) {
         return Vec::new();
     }
@@ -906,7 +1023,7 @@ fn on_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
             app.say(now, Level::Info, "wt stays open.");
         }
         KeyCode::Esc if !app.filter.is_empty() => app.change(|a| a.filter.clear()),
-        KeyCode::Char('q') | KeyCode::Esc => app.ask_quit(now),
+        KeyCode::Char('q') | KeyCode::Esc => return app.ask_quit(now),
         KeyCode::Char(c @ '1'..='4') => app.pane = PANES[(c as usize) - ('1' as usize)],
         KeyCode::Tab => app.pane = PANES[(app.pane.index() + 1) % PANES.len()],
         KeyCode::BackTab => app.pane = PANES[(app.pane.index() + PANES.len() - 1) % PANES.len()],
@@ -921,11 +1038,10 @@ fn on_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
                 );
                 app.say(now, Level::Warn, &msg);
             }
-            for p in PANES {
-                app.select(p, app.selected(p));
-            }
+            app.refit();
             return app.save_view();
         }
+        KeyCode::Char('w') => start_resize(app, now),
         KeyCode::Char('h') => {
             app.change(|a| a.hide_default = !a.hide_default);
             return app.save_view();
@@ -952,6 +1068,55 @@ fn on_key(app: &mut App, k: KeyEvent, now: &Zoned) -> Vec<Effect> {
             };
         }
         _ => return pane_key(app, k, now),
+    }
+    Vec::new()
+}
+
+/// Turns the resize keys on, for a border of the focused pane.
+fn start_resize(app: &mut App, now: &Zoned) {
+    let own = match app.pane {
+        Pane::Worktrees | Pane::Queue => Split::Left,
+        Pane::Prune => Split::PruneLog,
+        Pane::Log => Split::Right,
+    };
+    app.resizing = Some(own);
+    app.refit();
+    if app.resizing.is_none() {
+        let (w, h) = PANES_MIN;
+        let how = if app.panes {
+            format!("The panes need a terminal of {w}x{h}.")
+        } else {
+            "Press v to show the panes.".into()
+        };
+        let text = format!("No border to move here. {how}");
+        app.say(now, Level::Warn, &text);
+    }
+}
+
+fn resize_key(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    let s = app.screen();
+    let Some(b) = s.active else {
+        return app.end_resize();
+    };
+    let next = |forward: bool| {
+        let n = s.borders.len();
+        let i = s.borders.iter().position(|x| *x == b).unwrap_or(0);
+        Some(s.borders[(i + if forward { 1 } else { n - 1 }) % n].split)
+    };
+    let at = i32::from(b.at);
+    match code {
+        KeyCode::Tab => app.resizing = next(true),
+        KeyCode::BackTab => app.resizing = next(false),
+        KeyCode::Left | KeyCode::Char('h') if b.vertical => app.move_border(&b, at - 2),
+        KeyCode::Right | KeyCode::Char('l') if b.vertical => app.move_border(&b, at + 2),
+        KeyCode::Up | KeyCode::Char('k') if !b.vertical => app.move_border(&b, at - 1),
+        KeyCode::Down | KeyCode::Char('j') if !b.vertical => app.move_border(&b, at + 1),
+        KeyCode::Char('=') => {
+            app.sizes = Sizes::default();
+            app.refit();
+        }
+        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('w' | 'q') => return app.end_resize(),
+        _ => {}
     }
     Vec::new()
 }
@@ -1748,6 +1913,283 @@ mod tests {
         update(&mut a, Action::Resize(80, 24), &now());
         assert_eq!(a.screen().panes.len(), 1);
         assert!(a.panes);
+    }
+
+    /// Four panes with 60 worktrees, on a 160x48 terminal.
+    fn with_panes() -> App {
+        let mut a = app();
+        let rows = (0..60).map(|i| wt("app", &format!("b{i}"))).collect();
+        load(&mut a, 0, "app", "main", rows);
+        a.candidates = vec![candidate("app", "x"), candidate("app", "y")];
+        a.panes = true;
+        update(&mut a, Action::Resize(160, 48), &now());
+        a
+    }
+
+    fn border(a: &App, s: Split) -> Option<Border> {
+        a.screen().borders.into_iter().find(|b| b.split == s)
+    }
+
+    const SPLITS: [Split; 5] = [
+        Split::Columns,
+        Split::Left,
+        Split::Right,
+        Split::PruneLog,
+        Split::Details,
+    ];
+    const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+    const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+    const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+    #[test]
+    fn each_border_follows_the_pointer_from_any_of_its_cells() {
+        for split in SPLITS {
+            let cells = border(&with_panes(), split).unwrap().rect;
+            for at in cells.positions() {
+                let mut a = with_panes();
+                // The left and right borders meet the line between the columns.
+                let Some(b) = a
+                    .screen()
+                    .borders
+                    .iter()
+                    .find(|b| b.rect.contains(at))
+                    .copied()
+                else {
+                    panic!("no border at {at}")
+                };
+                if b.split != split {
+                    continue;
+                }
+                let (selected, pane) = (a.selected, a.pane);
+                assert_eq!(update(&mut a, mouse(DOWN, at.x, at.y), &now()), vec![]);
+                assert_eq!(a.screen().active, Some(b));
+                for by in 1..=3 {
+                    let (x, y) = if b.vertical {
+                        (at.x + by, at.y)
+                    } else {
+                        (at.x, at.y + by)
+                    };
+                    assert_eq!(update(&mut a, mouse(DRAG, x, y), &now()), vec![]);
+                    assert_eq!(border(&a, split).unwrap().at, b.at + by, "{split:?} {at}");
+                }
+                let fx = update(&mut a, mouse(UP, at.x, at.y), &now());
+                assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+                assert_eq!((a.selected, a.pane, a.drag), (selected, pane, None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_on_a_border_without_a_move_only_focuses_the_pane() {
+        let mut a = with_panes();
+        let r = border(&a, Split::Right).unwrap().rect;
+        update(&mut a, mouse(DOWN, r.x + 9, r.y + 1), &now());
+        assert_eq!(a.pane, Pane::Worktrees);
+        assert_eq!(update(&mut a, mouse(UP, r.x + 9, r.y + 1), &now()), vec![]);
+        assert_eq!((a.pane, a.sizes), (Pane::Log, Sizes::default()));
+        // A drag that starts on a row is not a resize.
+        let list = a.screen().pane(Pane::Worktrees).unwrap().list;
+        update(&mut a, mouse(DOWN, list.x, list.y + 2), &now());
+        update(&mut a, mouse(DRAG, list.x, list.y + 5), &now());
+        update(&mut a, mouse(UP, list.x, list.y + 5), &now());
+        assert_eq!(a.selected(Pane::Worktrees), 2);
+        assert_eq!(a.sizes, Sizes::default());
+    }
+
+    #[test]
+    fn a_drag_stops_at_the_smallest_panes_and_a_smaller_terminal_keeps_them() {
+        for split in SPLITS {
+            for to in [0, 500] {
+                let mut a = with_panes();
+                let b = border(&a, split).unwrap();
+                // Its ends can touch the line between the columns.
+                let (x, y) = (b.rect.x + b.rect.width / 2, b.rect.y + b.rect.height / 2);
+                update(&mut a, mouse(DOWN, x, y), &now());
+                let (tx, ty) = if b.vertical { (to, y) } else { (x, to) };
+                update(&mut a, mouse(DRAG, tx, ty), &now());
+                update(&mut a, mouse(UP, tx, ty), &now());
+                let want = if to == 0 { b.range.0 } else { b.range.1 };
+                let layout = a.screen().panes;
+                assert_eq!(border(&a, split).unwrap().at, want, "{split:?}");
+                for (w, h) in [(100, 28), (101, 29), (300, 90)] {
+                    update(&mut a, Action::Resize(w, h), &now());
+                    for p in a.screen().panes {
+                        assert!(p.outer.width >= 30 && p.outer.height >= 5, "{p:?}");
+                        if let (Pane::Prune, Some(log)) = (p.pane, p.log) {
+                            assert!(p.list.height >= 3 && log.height >= 3, "{p:?}");
+                        }
+                    }
+                }
+                // The share is kept, so the first size comes back with the first terminal.
+                update(&mut a, Action::Resize(160, 48), &now());
+                let same = a.screen().panes;
+                assert!(layout.iter().zip(&same).all(|(x, y)| x.outer == y.outer));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_that_a_smaller_terminal_interrupts_ends_cleanly() {
+        let mut a = with_panes();
+        let r = border(&a, Split::Columns).unwrap().rect;
+        update(&mut a, mouse(DOWN, r.x, r.y + 3), &now());
+        update(&mut a, mouse(DRAG, 60, r.y + 3), &now());
+        assert_eq!(update(&mut a, Action::Resize(80, 24), &now()), vec![]);
+        update(&mut a, mouse(DRAG, 20, 5), &now());
+        let fx = update(&mut a, mouse(UP, 20, 5), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        update(&mut a, Action::Resize(160, 48), &now());
+        assert_eq!(border(&a, Split::Columns).unwrap().at, 61);
+    }
+
+    #[test]
+    fn the_resize_keys_move_each_border_and_reset() {
+        let mut a = with_panes();
+        press(&mut a, 'w');
+        let first = a.screen().active.unwrap();
+        assert_eq!(first.split, Split::Left);
+        update(&mut a, key(KeyCode::Right), &now());
+        assert_eq!(a.sizes, Sizes::default());
+        update(&mut a, key(KeyCode::Down), &now());
+        assert_eq!(border(&a, Split::Left).unwrap().at, first.at + 1);
+        assert_eq!((a.pane, a.selected(Pane::Worktrees)), (Pane::Worktrees, 0));
+        let mut seen = Vec::new();
+        for _ in SPLITS {
+            update(&mut a, key(KeyCode::Tab), &now());
+            seen.push(a.resizing.unwrap());
+        }
+        assert!(SPLITS.iter().all(|s| seen.contains(s)), "{seen:?}");
+        let fx = update(&mut a, key(KeyCode::Enter), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        let saved = Action::SizesSaved(a.sizes);
+        assert_eq!(update(&mut a, saved, &now()), vec![]);
+        press(&mut a, 'w');
+        press(&mut a, '=');
+        assert_eq!(border(&a, Split::Left).unwrap().at, first.at);
+        let fx = update(&mut a, key(KeyCode::Esc), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(Sizes::default())]);
+    }
+
+    #[test]
+    fn empty_details_have_no_border() {
+        let mut a = with_panes();
+        assert!(border(&a, Split::Details).is_some());
+        a.candidates.clear();
+        assert_eq!(border(&a, Split::Details), None);
+    }
+
+    #[test]
+    fn the_resize_keys_need_a_border() {
+        let mut a = with_panes();
+        a.pane = Pane::Prune;
+        press(&mut a, 'w');
+        update(&mut a, Action::Resize(80, 24), &now());
+        // The Prune tab still has the border of its log.
+        assert_eq!(a.resizing, Some(Split::PruneLog));
+        update(&mut a, key(KeyCode::Enter), &now());
+        a.pane = Pane::Queue;
+        press(&mut a, 'w');
+        assert_eq!(a.resizing, None);
+        let said = |a: &App| a.log.lines.last().unwrap().text.clone();
+        assert!(said(&a).contains("need a terminal of 100x28"));
+        a.panes = false;
+        press(&mut a, 'w');
+        assert!(said(&a).contains("Press v"));
+    }
+
+    #[test]
+    fn the_resize_hint_names_the_border_that_moves() {
+        let mut a = with_panes();
+        press(&mut a, 'w');
+        a.resizing = Some(Split::Details);
+        chip(&a.screen().keys, "prune list | details");
+        a.candidates.clear();
+        assert_eq!(a.screen().active.unwrap().split, Split::Columns);
+        chip(&a.screen().keys, "left | right");
+    }
+
+    #[test]
+    fn a_quit_saves_the_sizes_first() {
+        let mut a = with_panes();
+        press(&mut a, 'w');
+        update(&mut a, key(KeyCode::Up), &now());
+        let ctrl_c = Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let fx = update(&mut a, ctrl_c, &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        assert!(!a.quit);
+        let saved = Action::SizesSaved(a.sizes);
+        update(&mut a, saved, &now());
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn a_quit_saves_a_drag_or_a_resize_that_is_still_open() {
+        let mut a = with_panes();
+        let r = border(&a, Split::Columns).unwrap().rect;
+        update(&mut a, mouse(DOWN, r.x, r.y + 3), &now());
+        update(&mut a, mouse(DRAG, 60, r.y + 3), &now());
+        let fx = press(&mut a, 'q');
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        assert!(!a.quit);
+
+        let mut a = with_panes();
+        a.busy = Some("create".into());
+        press(&mut a, 'q');
+        press(&mut a, 'w');
+        update(&mut a, key(KeyCode::Up), &now());
+        let fx = update(&mut a, Action::Done, &now());
+        assert!(fx.contains(&Effect::SaveSizes(a.sizes)), "{fx:?}");
+        assert!(!a.quit);
+        let saved = Action::SizesSaved(a.sizes);
+        update(&mut a, saved, &now());
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn a_drag_without_a_release_ends_at_the_next_click() {
+        let mut a = with_panes();
+        let r = border(&a, Split::Columns).unwrap().rect;
+        update(&mut a, mouse(DOWN, r.x, r.y + 3), &now());
+        update(&mut a, mouse(DRAG, 60, r.y + 3), &now());
+        let list = a.screen().pane(Pane::Worktrees).unwrap().list;
+        let fx = update(&mut a, mouse(DOWN, list.x, list.y + 2), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        assert_eq!((a.drag, a.selected(Pane::Worktrees)), (None, 2));
+    }
+
+    #[test]
+    fn a_question_during_a_resize_takes_the_keys_and_a_drag_still_ends() {
+        let mut a = with_panes();
+        press(&mut a, 'w');
+        let r = border(&a, Split::Columns).unwrap().rect;
+        update(&mut a, mouse(DOWN, r.x, r.y + 3), &now());
+        let (ask, rx) = confirm(None);
+        update(&mut a, ask, &now());
+        update(&mut a, mouse(DRAG, 60, r.y + 3), &now());
+        // With the resize keys on, the release saves too.
+        let fx = update(&mut a, mouse(UP, 60, r.y + 3), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
+        let sizes = a.sizes;
+        update(&mut a, key(KeyCode::Right), &later());
+        update(&mut a, key(KeyCode::Enter), &later());
+        assert_eq!(rx.recv().unwrap(), Answer::Cancel);
+        assert_eq!((a.sizes, a.resizing), (sizes, Some(Split::Columns)));
+    }
+
+    #[test]
+    fn a_resize_during_a_save_is_saved_after_it() {
+        let mut a = with_panes();
+        let drag = |a: &mut App, x: u16| {
+            let r = border(a, Split::Columns).unwrap().rect;
+            update(a, mouse(DOWN, r.x, r.y + 3), &now());
+            update(a, mouse(DRAG, x, r.y + 3), &now());
+            update(a, mouse(UP, x, r.y + 3), &now())
+        };
+        assert_eq!(drag(&mut a, 60).len(), 1);
+        let first = a.sizes;
+        assert_eq!(drag(&mut a, 90), vec![]);
+        let fx = update(&mut a, Action::SizesSaved(first), &now());
+        assert_eq!(fx, vec![Effect::SaveSizes(a.sizes)]);
     }
 
     #[test]

@@ -63,6 +63,7 @@ timer on. Press `t` to switch the queue timer, and `T` to switch the prune timer
 | --- | --- |
 | `1`-`4`, `Tab`, `Shift+Tab` | Move to another pane |
 | `v` | Switch between the tabs and all four panes at once |
+| `w` | Resize: the arrows move a border, `Tab` takes the next one, `=` resets every size, `Enter` ends |
 | `h` | Hide or show the worktrees on the default branch |
 | `r` | Refresh (in Prune, check now) |
 | `t`, `T` | Queue timer, prune timer |
@@ -73,12 +74,19 @@ timer on. Press `t` to switch the queue timer, and `T` to switch the prune timer
 a terminal of 100x28. In a smaller one the tabs stay, the tab line says so, and the panes come back
 when the terminal grows. `wt` saves the choice as `tui.panes`.
 
+**Sizes.** Drag a border with the mouse, or press `w`, to resize the four panes, the prune log and the
+prune details. The border that moves turns yellow and thick. The **Prune** tab uses the same sizes as
+its pane. Each pane keeps a minimum size. The details hide when the **Prune** pane has less than 72
+columns, or its list less than 10 rows. To go back to the default sizes, press `w`, then `=`, then
+`Enter`. `wt` saves the sizes as shares of the screen in `~/.local/state/wt/panes.toml` when you release
+the border or end `w`. A missing or invalid value there gives the default size.
+
 **Default branch.** `h` hides the worktree that is on the default branch of its repo, and the counts
 follow. The default branch is what `origin/HEAD` points at, else `base_branch` when it exists. `wt`
 saves the choice as `tui.hide_default_branch`.
 
-**Mouse.** Click a tab, a pane, a row, a key at the bottom, a timer, or a choice in a dialog. The wheel
-scrolls what is under the pointer. To select text, hold `Shift` while you drag. On macOS, some
+**Mouse.** Click a tab, a pane, a row, a key at the bottom, a timer, or a choice in a dialog. Drag
+a border to move it. The wheel scrolls what is under the pointer. To select text, hold `Shift` while you drag. On macOS, some
 terminals use `Option` (iTerm2) or `Fn` (Terminal) instead.
 
 **Dialogs.** `←` `→` or `Tab` move between the choices, and `Enter` takes the marked one. `y`, `n` and

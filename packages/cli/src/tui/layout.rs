@@ -9,11 +9,19 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, Dialog, PANES, Pane};
 use super::log::Log;
+use super::sizes::Split;
 
 /// The smallest terminal that shows the four panes at once.
 pub const PANES_MIN: (u16, u16) = (100, 28);
 const CARD_MIN_WIDTH: u16 = 72;
 const CARD_HEIGHT: u16 = 10;
+/// The smallest sizes on each side of a split.
+const MIN_COLUMNS: (u16, u16) = (30, 30);
+const MIN_LEFT: (u16, u16) = (5, 5);
+const MIN_RIGHT: (u16, u16) = (9, 5);
+/// The second side holds the title of the log.
+const MIN_PRUNE_LOG: (u16, u16) = (3, 4);
+const MIN_DETAILS: (u16, u16) = (20, 30);
 
 /// A piece of text that stands for a key: a click presses it.
 #[derive(Debug, Clone)]
@@ -222,11 +230,31 @@ pub struct DialogBox {
     pub buttons: Vec<Placed>,
 }
 
+/// A border the user can move now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Border {
+    pub split: Split,
+    /// The border is a vertical line, so it moves left and right.
+    pub vertical: bool,
+    /// The cells that show it, and that the mouse can take.
+    pub rect: Rect,
+    /// Where the first side starts, and its size.
+    pub start: u16,
+    pub at: u16,
+    /// The smallest and the largest size of the first side.
+    pub range: (u16, u16),
+    /// Both sides.
+    pub total: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct Screen {
     pub header: Vec<Placed>,
     pub tabs: Vec<Placed>,
     pub panes: Vec<PaneBox>,
+    pub borders: Vec<Border>,
+    /// The border that a drag or the resize keys move.
+    pub active: Option<Border>,
     pub status: Rect,
     pub keys: Vec<Placed>,
     pub dialog: Option<DialogBox>,
@@ -245,8 +273,70 @@ pub fn fits_panes(area: Rect) -> bool {
     area.width >= PANES_MIN.0 && area.height >= PANES_MIN.1
 }
 
+/// Cuts `area` in two: the size the user chose, else `default`, within the limits. An area
+/// too small for the limits takes the default, and its border does not move.
+fn cut(
+    app: &App,
+    split: Split,
+    area: Rect,
+    default: u16,
+    min: (u16, u16),
+    borders: &mut Vec<Border>,
+) -> [Rect; 2] {
+    let vertical = matches!(split, Split::Columns | Split::Details);
+    let (start, total) = if vertical {
+        (area.x, area.width)
+    } else {
+        (area.y, area.height)
+    };
+    let fits = total >= min.0 + min.1;
+    let at = if fits {
+        let want = app.sizes.cells(split, total).unwrap_or(default);
+        want.clamp(min.0, total - min.1)
+    } else {
+        default.min(total)
+    };
+    let sides = [Constraint::Length(at), Constraint::Fill(1)];
+    let [a, b] = if vertical {
+        Layout::horizontal(sides).areas(area)
+    } else {
+        Layout::vertical(sides).areas(area)
+    };
+    if fits {
+        let rect = match split {
+            // Two framed panes: the frame of each one is the border.
+            Split::Columns => Rect::new(b.x - 1, b.y, 2, b.height),
+            Split::Left | Split::Right => Rect::new(b.x, b.y - 1, b.width, 2),
+            Split::PruneLog => Rect { height: 1, ..b },
+            Split::Details => Rect { width: 1, ..b },
+        };
+        borders.push(Border {
+            split,
+            vertical,
+            rect,
+            start,
+            at,
+            range: (min.0, total - min.1),
+            total,
+        });
+    }
+    [a, b]
+}
+
+/// The border that a drag or the resize keys move. When the chosen one is not on screen, the
+/// keys take the first one.
+fn active(app: &App, borders: &[Border]) -> Option<Border> {
+    let find = |s: Split| borders.iter().find(|b| b.split == s).copied();
+    match (&app.drag, app.resizing) {
+        (Some(d), _) => find(d.split),
+        (None, Some(s)) => find(s).or_else(|| borders.first().copied()),
+        (None, None) => None,
+    }
+}
+
 pub fn screen(app: &App, area: Rect) -> Screen {
-    let hints = hints(app);
+    let mut hints = hints(app, area);
+    // The resize keys take the same rows, or the panes would move when they show.
     let key_rows = flow_rows(&hints, area.width, 2);
     let [head, tabs, body, status, keys] = Layout::vertical([
         Constraint::Length(1),
@@ -256,31 +346,50 @@ pub fn screen(app: &App, area: Rect) -> Screen {
         Constraint::Length(key_rows),
     ])
     .areas(area);
+    let mut borders = Vec::new();
+    let bs = &mut borders;
     let panes = if app.panes && fits_panes(area) {
-        let [left, right] = Layout::horizontal([Constraint::Fill(1); 2]).areas(body);
-        let [a, b] = Layout::vertical([Constraint::Fill(1); 2]).areas(left);
-        let [c, d] =
-            Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(right);
+        let half = |n: u16| n.div_ceil(2);
+        let [left, right] = cut(app, Split::Columns, body, half(body.width), MIN_COLUMNS, bs);
+        let [a, b] = cut(app, Split::Left, left, half(left.height), MIN_LEFT, bs);
+        let most = percent(right.height, 65);
+        let [c, d] = cut(app, Split::Right, right, most, MIN_RIGHT, bs);
         vec![
-            pane_box(Pane::Worktrees, a, true),
-            pane_box(Pane::Queue, b, true),
-            pane_box(Pane::Prune, c, true),
-            pane_box(Pane::Log, d, true),
+            pane_box(app, Pane::Worktrees, a, true, bs),
+            pane_box(app, Pane::Queue, b, true, bs),
+            pane_box(app, Pane::Prune, c, true, bs),
+            pane_box(app, Pane::Log, d, true, bs),
         ]
     } else {
-        vec![pane_box(app.pane, body, false)]
+        vec![pane_box(app, app.pane, body, false, bs)]
     };
+    let active = active(app, &borders);
+    if let Some(b) = active.filter(|_| app.resizing.is_some()) {
+        hints = resize_hints(b.split);
+    }
     Screen {
         header: flow(header(app), head),
         tabs: flow(tab_chips(app, area), tabs),
         panes,
+        active,
+        borders,
         status,
         keys: flow(hints, keys),
         dialog: app.dialog().map(|d| dialog(app, d, area)),
     }
 }
 
-fn pane_box(pane: Pane, outer: Rect, framed: bool) -> PaneBox {
+fn percent(n: u16, p: u16) -> u16 {
+    n / 100 * p + (n % 100 * p + 50) / 100
+}
+
+fn pane_box(
+    app: &App,
+    pane: Pane,
+    outer: Rect,
+    framed: bool,
+    borders: &mut Vec<Border>,
+) -> PaneBox {
     let inner = if framed {
         outer.inner(ratatui::layout::Margin::new(1, 1))
     } else {
@@ -302,23 +411,24 @@ fn pane_box(pane: Pane, outer: Rect, framed: bool) -> PaneBox {
             b.log = Some(inner);
         }
         Pane::Prune => {
-            let with_card = inner.width >= CARD_MIN_WIDTH && inner.height >= CARD_HEIGHT + 4;
-            let top = if with_card {
-                CARD_HEIGHT.max(inner.height * 2 / 5)
+            let wide = inner.width >= CARD_MIN_WIDTH;
+            let part = (inner.height * 2 / 5).max(1);
+            let top = if wide && inner.height >= CARD_HEIGHT + 4 {
+                CARD_HEIGHT.max(part)
             } else {
-                inner.height * 2 / 5
+                part
             };
-            let [list, title, log] = Layout::vertical([
-                Constraint::Length(top.max(1)),
-                Constraint::Length(1),
-                Constraint::Fill(1),
-            ])
-            .areas(inner);
+            let [list, rest] = cut(app, Split::PruneLog, inner, top, MIN_PRUNE_LOG, borders);
+            let [title, log] =
+                Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(rest);
             b.list = list;
-            if with_card {
-                let [l, card] =
-                    Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-                        .areas(list);
+            if wide && list.height >= CARD_HEIGHT {
+                let width = percent(list.width, 40);
+                let [l, card] = cut(app, Split::Details, list, width, MIN_DETAILS, borders);
+                // Without a candidate there are no details, so no line to take.
+                if app.candidates.is_empty() {
+                    borders.retain(|b| b.split != Split::Details);
+                }
                 b.list = l;
                 b.card = Some(card);
             }
@@ -434,7 +544,26 @@ fn tab_chips(app: &App, area: Rect) -> Vec<Chip> {
     chips
 }
 
-fn hints(app: &App) -> Vec<Chip> {
+fn resize_hints(split: Split) -> Vec<Chip> {
+    use KeyCode::{Char, Down, Enter, Left, Right, Tab, Up};
+    let (what, less, more) = match split {
+        Split::Columns => ("left | right", ("←", Left), ("→", Right)),
+        Split::Left => ("Worktrees | Queue", ("↑", Up), ("↓", Down)),
+        Split::Right => ("Prune | Log", ("↑", Up), ("↓", Down)),
+        Split::PruneLog => ("prune list | prune log", ("↑", Up), ("↓", Down)),
+        Split::Details => ("prune list | details", ("←", Left), ("→", Right)),
+    };
+    vec![
+        Chip::text(Line::from(format!("Resize {what}")).yellow()),
+        Chip::hint(less.0, "move", less.1),
+        Chip::hint(more.0, "move", more.1),
+        Chip::hint("Tab", "next border", Tab),
+        Chip::hint("=", "default sizes", Char('=')),
+        Chip::hint("Enter", "done", Enter),
+    ]
+}
+
+fn hints(app: &App, area: Rect) -> Vec<Chip> {
     use KeyCode::{Char, Enter, Esc};
     if app.filtering {
         return vec![
@@ -496,6 +625,9 @@ fn hints(app: &App) -> Vec<Chip> {
         if app.panes { "tabs" } else { "panes" },
         Char('v'),
     ));
+    if (app.panes && fits_panes(area)) || app.pane == Pane::Prune {
+        c.push(Chip::hint("w", "resize", Char('w')));
+    }
     c.push(Chip::hint("t", "queue timer", Char('t')));
     c.push(Chip::hint("T", "prune timer", Char('T')));
     c
